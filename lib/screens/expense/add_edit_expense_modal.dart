@@ -11,10 +11,15 @@ import '../../core/utils/date_formatter.dart';
 
 class AddEditExpenseModal extends StatefulWidget {
   final Expense? existingExpense;
+  final int? initialAccountId;
 
-  const AddEditExpenseModal({super.key, this.existingExpense});
+  const AddEditExpenseModal({super.key, this.existingExpense, this.initialAccountId});
 
-  static Future<void> show(BuildContext context, {Expense? existingExpense}) async {
+  static Future<void> show(
+    BuildContext context, {
+    Expense? existingExpense,
+    int? initialAccountId,
+  }) async {
     await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -23,7 +28,10 @@ class AddEditExpenseModal extends StatefulWidget {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => AddEditExpenseModal(existingExpense: existingExpense),
+      builder: (ctx) => AddEditExpenseModal(
+        existingExpense: existingExpense,
+        initialAccountId: initialAccountId,
+      ),
     );
   }
 
@@ -62,7 +70,9 @@ class _AddEditExpenseModalState extends State<AddEditExpenseModal> {
 
         final accounts = accountProvider.accounts;
         final defaultAccount = accountProvider.defaultAccount;
-        if (defaultAccount != null) {
+        if (widget.initialAccountId != null) {
+          _selectedAccountId = widget.initialAccountId;
+        } else if (defaultAccount != null) {
           _selectedAccountId = defaultAccount.id;
         } else if (accounts.isNotEmpty) {
           _selectedAccountId = accounts.first.id;

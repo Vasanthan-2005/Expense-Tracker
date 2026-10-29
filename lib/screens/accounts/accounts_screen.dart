@@ -13,6 +13,7 @@ import '../../providers/settings_provider.dart';
 import '../../core/database/database_helper.dart';
 import '../../core/utils/currency_formatter.dart';
 import 'add_edit_account_modal.dart';
+import 'account_expenses_screen.dart';
 import '../income/add_edit_income_modal.dart';
 import '../income/income_history_modal.dart';
 import '../transfer/transfer_money_modal.dart';
@@ -147,6 +148,7 @@ class AccountsScreen extends StatelessWidget {
 
                       return Card(
                         margin: const EdgeInsets.only(bottom: 12),
+                        clipBehavior: Clip.antiAlias,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(16),
                           side: BorderSide(
@@ -154,9 +156,11 @@ class AccountsScreen extends StatelessWidget {
                             width: account.isDefault ? 2 : 1,
                           ),
                         ),
-                        child: Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Column(
+                        child: InkWell(
+                          onTap: () => AccountExpensesScreen.show(context, account),
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Row(
@@ -228,7 +232,9 @@ class AccountsScreen extends StatelessWidget {
                                   ),
                                   PopupMenuButton<String>(
                                     onSelected: (val) async {
-                                      if (val == 'edit') {
+                                      if (val == 'expenses') {
+                                        AccountExpensesScreen.show(context, account);
+                                      } else if (val == 'edit') {
                                         AddEditAccountModal.show(context, existingAccount: account);
                                       } else if (val == 'default') {
                                         await accountProvider.setDefaultAccount(account.id!);
@@ -237,6 +243,16 @@ class AccountsScreen extends StatelessWidget {
                                       }
                                     },
                                     itemBuilder: (ctx) => [
+                                      const PopupMenuItem(
+                                        value: 'expenses',
+                                        child: Row(
+                                          children: [
+                                            Icon(Icons.receipt_long_outlined, size: 20),
+                                            SizedBox(width: 8),
+                                            Text('View Expenses'),
+                                          ],
+                                        ),
+                                      ),
                                       const PopupMenuItem(
                                         value: 'edit',
                                         child: Row(
@@ -441,10 +457,39 @@ class AccountsScreen extends StatelessWidget {
                                   ),
                                 );
                               }),
+                              // Tap card to view expenses prompt
+                              Padding(
+                                padding: const EdgeInsets.only(top: 10),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.receipt_long_rounded,
+                                      size: 13,
+                                      color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.65),
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      'Tap to view expense history date-wise',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.65),
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                    const Spacer(),
+                                    Icon(
+                                      Icons.chevron_right_rounded,
+                                      size: 16,
+                                      color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ],
                           ),
                         ),
-                      );
+                      ),
+                    );
                     },
                   ),
                 ],
@@ -531,10 +576,12 @@ class AccountsScreen extends StatelessWidget {
           type: 'income',
         );
         salaryCatId = await db.insertCategory(newSalaryCat);
+        if (!context.mounted) return;
         await categoryProvider.loadCategories();
       }
     }
 
+    if (!context.mounted) return;
     final income = Income(
       amountMinorUnits: amountPaise,
       accountId: account.id!,
