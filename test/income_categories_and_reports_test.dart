@@ -340,7 +340,6 @@ void main() {
     test('8. Legacy incomes with null category_id are cleanly grouped and displayed under Salary', () async {
       final accounts = await dbHelper.getAccounts();
       final acc = accounts.first;
-      final allCats = await dbHelper.getCategories();
       final incomeCats = await dbHelper.getCategories(type: 'income');
       final salaryCat = incomeCats.firstWhere((c) => c.name.toLowerCase() == 'salary');
 
