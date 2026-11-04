@@ -948,6 +948,7 @@ class _SettingsScreenState extends State<SettingsScreen>
         title: const Text('Settings'),
       ),
       body: SingleChildScrollView(
+        physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 90),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -978,7 +979,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           ),
                           const SizedBox(width: 8),
                           _ThemeOptionItem(
-                            title: 'Pitch',
+                            title: 'AMOLED',
                             option: AppThemeOption.pitchBlack,
                             selected: settingsProvider.themeOption == AppThemeOption.pitchBlack,
                             bgPreviewColor: const Color(0xFF000000),
@@ -1005,6 +1006,24 @@ class _SettingsScreenState extends State<SettingsScreen>
                           ),
                         ],
                       ),
+                      if (settingsProvider.themeOption == AppThemeOption.pitchBlack) ...[
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            const Icon(Icons.battery_saver_rounded, size: 15, color: Color(0xFF10B981)),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                'AMOLED Black turns off display pixels on OLED screens for maximum battery savings.',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.75),
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1201,6 +1220,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                           onChanged: (enabled) => sp.setAccountsSectionEnabled(enabled),
                         ),
                         if (isAccountsEnabled) ...[
+
                           const Divider(height: 1),
                           ListTile(
                             leading: Container(

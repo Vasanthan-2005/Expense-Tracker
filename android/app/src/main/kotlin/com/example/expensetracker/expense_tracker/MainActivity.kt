@@ -27,6 +27,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun isBubbleEnabled(): Boolean {
+        val prefs = getSharedPreferences("bubble_prefs", Context.MODE_PRIVATE)
+        return prefs.getBoolean("is_enabled", false)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
@@ -41,6 +46,8 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 "startBubble" -> {
+                    val prefs = getSharedPreferences("bubble_prefs", Context.MODE_PRIVATE)
+                    prefs.edit().putBoolean("is_enabled", true).apply()
                     if (checkOverlayPermission()) {
                         val intent = Intent(this, FloatingBubbleService::class.java)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -54,17 +61,42 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "stopBubble" -> {
-                    val intent = Intent(this, FloatingBubbleService::class.java)
-                    stopService(intent)
+                    val prefs = getSharedPreferences("bubble_prefs", Context.MODE_PRIVATE)
+                    prefs.edit().putBoolean("is_enabled", false).apply()
+                    FloatingBubbleService.instance?.stopSelfService()
+                    val intent = Intent(this, FloatingBubbleService::class.java).apply {
+                        action = FloatingBubbleService.ACTION_STOP_BUBBLE
+                    }
+                    try {
+                        startService(intent)
+                    } catch (_: Exception) {}
+                    try {
+                        stopService(intent)
+                    } catch (_: Exception) {}
                     result.success(true)
                 }
                 "isBubbleRunning" -> {
-                    result.success(FloatingBubbleService.isRunning)
+                    result.success(FloatingBubbleService.isRunning && isBubbleEnabled())
                 }
                 "updateTheme" -> {
                     val themeName = call.argument<String>("theme") ?: "dark"
                     val prefs = getSharedPreferences("bubble_prefs", Context.MODE_PRIVATE)
                     prefs.edit().putString("theme_option", themeName).apply()
+                    FloatingBubbleService.instance?.onThemeUpdated(themeName)
+                    val intent = Intent(this, FloatingBubbleService::class.java).apply {
+                        action = FloatingBubbleService.ACTION_UPDATE_THEME
+                        putExtra("theme", themeName)
+                    }
+                    try {
+                        startService(intent)
+                    } catch (_: Exception) {}
+                    result.success(true)
+                }
+                "updateCurrency" -> {
+                    val symbol = call.argument<String>("currency") ?: "₹"
+                    val prefs = getSharedPreferences("bubble_prefs", Context.MODE_PRIVATE)
+                    prefs.edit().putString("currency_symbol", symbol).apply()
+                    FloatingBubbleService.instance?.onCurrencyUpdated(symbol)
                     result.success(true)
                 }
                 else -> {
@@ -89,7 +121,7 @@ class MainActivity : FlutterActivity() {
                             pInfo.longVersionCode
                         } else {
                             @Suppress("DEPRECATION")
-                            pInfo.versionCode.toLong()
+                            packageManager.getPackageInfo(packageName, 0).versionCode.toLong()
                         }
                         result.success(mapOf("versionName" to versionName, "versionCode" to versionCode))
                     } catch (e: Exception) {
@@ -157,11 +189,26 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (FloatingBubbleService.isRunning) {
+        if (!isBubbleEnabled()) {
+            if (FloatingBubbleService.isRunning) {
+                FloatingBubbleService.instance?.stopSelfService()
+                val intent = Intent(this, FloatingBubbleService::class.java).apply {
+                    action = FloatingBubbleService.ACTION_STOP_BUBBLE
+                }
+                try {
+                    startService(intent)
+                } catch (_: Exception) {}
+                try {
+                    stopService(intent)
+                } catch (_: Exception) {}
+            }
+        } else if (FloatingBubbleService.isRunning) {
             val intent = Intent(this, FloatingBubbleService::class.java).apply {
                 action = FloatingBubbleService.ACTION_HIDE_BUBBLE
             }
-            startService(intent)
+            try {
+                startService(intent)
+            } catch (_: Exception) {}
         }
     }
 
@@ -181,11 +228,28 @@ class MainActivity : FlutterActivity() {
             unregisterReceiver(expenseReceiver)
         } catch (_: Exception) {}
 
-        if (FloatingBubbleService.isRunning) {
-            val intent = Intent(this, FloatingBubbleService::class.java).apply {
-                action = FloatingBubbleService.ACTION_SHOW_BUBBLE
+        if (isBubbleEnabled()) {
+            if (FloatingBubbleService.isRunning) {
+                val intent = Intent(this, FloatingBubbleService::class.java).apply {
+                    action = FloatingBubbleService.ACTION_SHOW_BUBBLE
+                }
+                try {
+                    startService(intent)
+                } catch (_: Exception) {}
             }
-            startService(intent)
+        } else {
+            if (FloatingBubbleService.isRunning) {
+                FloatingBubbleService.instance?.stopSelfService()
+                val intent = Intent(this, FloatingBubbleService::class.java).apply {
+                    action = FloatingBubbleService.ACTION_STOP_BUBBLE
+                }
+                try {
+                    startService(intent)
+                } catch (_: Exception) {}
+                try {
+                    stopService(intent)
+                } catch (_: Exception) {}
+            }
         }
     }
 

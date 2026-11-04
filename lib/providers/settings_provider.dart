@@ -27,6 +27,8 @@ class SettingsProvider with ChangeNotifier {
   String get currencySymbol => _settings.currencySymbol;
   bool get isFloatingBubbleEnabled => _settings.isFloatingBubbleEnabled;
   bool get isAccountsSectionEnabled => _settings.isAccountsSectionEnabled;
+  String get accountDisplayMode => _settings.accountDisplayMode;
+  bool get isAccountSpendingsMode => _settings.isAccountSpendingsMode;
   int? get lastCategoryId => _settings.lastCategoryId;
   String get exportFolderPath => _settings.exportFolderPath;
   int? get overallMonthlyBudgetPaise => _settings.overallMonthlyBudgetPaise;
@@ -59,11 +61,16 @@ class SettingsProvider with ChangeNotifier {
     try {
       _settings = await DatabaseHelper.instance.getSettings();
       await NativeBubbleService.updateTheme(_settings.themeOption.name);
+      await NativeBubbleService.updateCurrency(_settings.currencySymbol);
       if (_settings.isFloatingBubbleEnabled) {
         final granted = await NativeBubbleService.checkPermission();
         if (granted) {
           await NativeBubbleService.startBubble();
+        } else {
+          await NativeBubbleService.stopBubble();
         }
+      } else {
+        await NativeBubbleService.stopBubble();
       }
     } catch (e) {
       debugPrint('Error loading settings: $e');
@@ -78,7 +85,11 @@ class SettingsProvider with ChangeNotifier {
       final granted = await NativeBubbleService.checkPermission();
       if (granted) {
         await NativeBubbleService.startBubble();
+      } else {
+        await NativeBubbleService.stopBubble();
       }
+    } else {
+      await NativeBubbleService.stopBubble();
     }
   }
 
@@ -93,6 +104,7 @@ class SettingsProvider with ChangeNotifier {
     _settings = _settings.copyWith(currencySymbol: symbol);
     notifyListeners();
     await DatabaseHelper.instance.updateSetting('currency_symbol', symbol);
+    await NativeBubbleService.updateCurrency(symbol);
   }
 
   Future<void> setAccountsSectionEnabled(bool enabled) async {
@@ -101,21 +113,29 @@ class SettingsProvider with ChangeNotifier {
     await DatabaseHelper.instance.updateSetting('accounts_section_enabled', enabled ? 'true' : 'false');
   }
 
+  Future<void> setAccountDisplayMode(String mode) async {
+    _settings = _settings.copyWith(accountDisplayMode: mode);
+    notifyListeners();
+    await DatabaseHelper.instance.updateSetting('account_display_mode', mode);
+  }
+
   Future<void> setFloatingBubbleEnabled(bool enabled) async {
     if (enabled) {
-      _settings = _settings.copyWith(isFloatingBubbleEnabled: true);
-      notifyListeners();
-      await DatabaseHelper.instance.updateSetting('floating_bubble_enabled', 'true');
-
       final granted = await NativeBubbleService.checkPermission();
       if (!granted) {
         await NativeBubbleService.requestPermission();
         final recheck = await NativeBubbleService.checkPermission();
-        if (recheck) {
-          await NativeBubbleService.startBubble();
+        if (!recheck) {
+          _settings = _settings.copyWith(isFloatingBubbleEnabled: false);
+          notifyListeners();
+          await DatabaseHelper.instance.updateSetting('floating_bubble_enabled', 'false');
+          await NativeBubbleService.stopBubble();
+          return;
         }
-        return;
       }
+      _settings = _settings.copyWith(isFloatingBubbleEnabled: true);
+      notifyListeners();
+      await DatabaseHelper.instance.updateSetting('floating_bubble_enabled', 'true');
       await NativeBubbleService.startBubble();
     } else {
       _settings = _settings.copyWith(isFloatingBubbleEnabled: false);

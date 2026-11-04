@@ -709,6 +709,95 @@ class DatabaseHelper {
     return balanceMap;
   }
 
+  /// Calculates the overall total spendings (expenses) for every account.
+  Future<Map<int, int>> getAccountTotalSpendings() async {
+    final db = await database;
+    final res = await db.rawQuery('''
+      SELECT 
+        a.id,
+        COALESCE((SELECT SUM(amount) FROM expenses WHERE account_id = a.id), 0) AS total_spent
+      FROM accounts a
+    ''');
+
+    final Map<int, int> spendingMap = {};
+    for (final row in res) {
+      final id = row['id'] as int;
+      final spent = (row['total_spent'] as int?) ?? 0;
+      spendingMap[id] = spent;
+    }
+    return spendingMap;
+  }
+
+  /// Calculates the monthly spendings (expenses) for every account for a specific month.
+  Future<Map<int, int>> getAccountMonthlySpendings(int year, int month) async {
+    final db = await database;
+    final yearStr = year.toString().padLeft(4, '0');
+    final monthStr = month.toString().padLeft(2, '0');
+    final lastDay = DateTime(year, month + 1, 0).day.toString().padLeft(2, '0');
+    final startIso = '$yearStr-$monthStr-01';
+    final endIso = '$yearStr-$monthStr-$lastDay';
+
+    final res = await db.rawQuery('''
+      SELECT 
+        a.id,
+        COALESCE((SELECT SUM(amount) FROM expenses WHERE account_id = a.id AND date >= ? AND date <= ?), 0) AS total_spent
+      FROM accounts a
+    ''', [startIso, endIso]);
+
+    final Map<int, int> spendingMap = {};
+    for (final row in res) {
+      final id = row['id'] as int;
+      final spent = (row['total_spent'] as int?) ?? 0;
+      spendingMap[id] = spent;
+    }
+    return spendingMap;
+  }
+
+  /// Calculates transaction statistics for every account:
+  /// - totalCount: sum of (expenses + incomes + transfers)
+  /// - totalVolumePaise: sum of amounts of all related transactions
+  /// - expenseCount, incomeCount, transferCount
+  Future<Map<int, Map<String, int>>> getAccountTransactionStats() async {
+    final db = await database;
+    final res = await db.rawQuery('''
+      SELECT 
+        a.id,
+        COALESCE((SELECT COUNT(*) FROM expenses WHERE account_id = a.id), 0) AS exp_count,
+        COALESCE((SELECT SUM(amount) FROM expenses WHERE account_id = a.id), 0) AS exp_total,
+        COALESCE((SELECT COUNT(*) FROM incomes WHERE account_id = a.id), 0) AS inc_count,
+        COALESCE((SELECT SUM(amount) FROM incomes WHERE account_id = a.id), 0) AS inc_total,
+        COALESCE((SELECT COUNT(*) FROM transfers WHERE from_account_id = a.id OR to_account_id = a.id), 0) AS tr_count,
+        COALESCE((SELECT SUM(amount) FROM transfers WHERE from_account_id = a.id OR to_account_id = a.id), 0) AS tr_total
+      FROM accounts a
+    ''');
+
+    final Map<int, Map<String, int>> statsMap = {};
+    for (final row in res) {
+      final id = row['id'] as int;
+      final expCount = (row['exp_count'] as int?) ?? 0;
+      final expTotal = (row['exp_total'] as int?) ?? 0;
+      final incCount = (row['inc_count'] as int?) ?? 0;
+      final incTotal = (row['inc_total'] as int?) ?? 0;
+      final trCount = (row['tr_count'] as int?) ?? 0;
+      final trTotal = (row['tr_total'] as int?) ?? 0;
+
+      final totalCount = expCount + incCount + trCount;
+      final totalVolume = expTotal + incTotal + trTotal;
+
+      statsMap[id] = {
+        'totalCount': totalCount,
+        'totalVolumePaise': totalVolume,
+        'expenseCount': expCount,
+        'expenseTotalPaise': expTotal,
+        'incomeCount': incCount,
+        'incomeTotalPaise': incTotal,
+        'transferCount': trCount,
+        'transferTotalPaise': trTotal,
+      };
+    }
+    return statsMap;
+  }
+
   // --- EXPENSE CRUD ---
 
   Future<int> insertExpense(Expense expense) async {

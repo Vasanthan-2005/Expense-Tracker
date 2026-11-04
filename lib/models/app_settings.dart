@@ -10,6 +10,7 @@ class AppSettings {
   final String currencySymbol;
   final bool isFloatingBubbleEnabled;
   final bool isAccountsSectionEnabled;
+  final String accountDisplayMode; // 'balance' or 'spendings'
   final int? lastCategoryId;
   final String exportFolderPath;
   final int? overallMonthlyBudgetPaise;
@@ -28,6 +29,7 @@ class AppSettings {
     this.currencySymbol = '₹',
     this.isFloatingBubbleEnabled = false,
     this.isAccountsSectionEnabled = true,
+    this.accountDisplayMode = 'balance',
     this.lastCategoryId,
     this.exportFolderPath = 'Download/expense-reports',
     this.overallMonthlyBudgetPaise,
@@ -43,6 +45,7 @@ class AppSettings {
   double get overallMonthlyBudgetDouble => (overallMonthlyBudgetPaise ?? 0) / 100.0;
   bool get isOverallBudgetSet => overallMonthlyBudgetPaise != null && overallMonthlyBudgetPaise! > 0;
   bool get isPositiveOnlyCelebration => celebrationMode == 'positive_only';
+  bool get isAccountSpendingsMode => accountDisplayMode == 'spendings';
   double get salaryCreditAmountDouble => (salaryCreditAmountPaise ?? 0) / 100.0;
   bool get isSalaryCreditAmountSet => salaryCreditAmountPaise != null && salaryCreditAmountPaise! > 0;
   double get monthlyExpenseAmountDouble => (monthlyExpenseAmountPaise ?? 0) / 100.0;
@@ -53,6 +56,7 @@ class AppSettings {
     String? currencySymbol,
     bool? isFloatingBubbleEnabled,
     bool? isAccountsSectionEnabled,
+    String? accountDisplayMode,
     int? lastCategoryId,
     String? exportFolderPath,
     int? overallMonthlyBudgetPaise,
@@ -72,6 +76,7 @@ class AppSettings {
       currencySymbol: currencySymbol ?? this.currencySymbol,
       isFloatingBubbleEnabled: isFloatingBubbleEnabled ?? this.isFloatingBubbleEnabled,
       isAccountsSectionEnabled: isAccountsSectionEnabled ?? this.isAccountsSectionEnabled,
+      accountDisplayMode: accountDisplayMode ?? this.accountDisplayMode,
       lastCategoryId: lastCategoryId ?? this.lastCategoryId,
       exportFolderPath: exportFolderPath ?? this.exportFolderPath,
       overallMonthlyBudgetPaise: resetOverallMonthlyBudget
@@ -97,6 +102,7 @@ class AppSettings {
       'currency_symbol': currencySymbol,
       'floating_bubble_enabled': isFloatingBubbleEnabled ? 'true' : 'false',
       'accounts_section_enabled': isAccountsSectionEnabled ? 'true' : 'false',
+      'account_display_mode': accountDisplayMode,
       'last_category_id': lastCategoryId?.toString() ?? '',
       'export_folder_path': exportFolderPath,
       'overall_monthly_budget': overallMonthlyBudgetPaise?.toString() ?? '',
@@ -163,6 +169,7 @@ class AppSettings {
       currencySymbol: map['currency_symbol'] ?? '₹',
       isFloatingBubbleEnabled: map['floating_bubble_enabled'] == 'true',
       isAccountsSectionEnabled: accountsEnabled,
+      accountDisplayMode: map['account_display_mode'] ?? 'balance',
       lastCategoryId: categoryId,
       exportFolderPath: exportPath,
       overallMonthlyBudgetPaise: overallBudgetPaise,

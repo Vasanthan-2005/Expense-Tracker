@@ -68,6 +68,15 @@ class NativeBubbleService {
     }
   }
 
+  static Future<void> updateCurrency(String currencySymbol) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod('updateCurrency', {'currency': currencySymbol});
+    } catch (e) {
+      debugPrint('Error updating native bubble currency: $e');
+    }
+  }
+
   static void initializeListener(VoidCallback onExpenseAdded) {
     if (kIsWeb || !Platform.isAndroid) return;
     _channel.setMethodCallHandler((call) async {

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../providers/expense_provider.dart';
@@ -224,7 +225,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       body: RefreshIndicator(
         onRefresh: () => _refreshData(context),
         child: SingleChildScrollView(
-          physics: const AlwaysScrollableScrollPhysics(),
+          physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
           padding: const EdgeInsets.only(bottom: 80),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -249,6 +250,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       padding: EdgeInsets.zero,
                       constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                       onPressed: () {
+                        HapticFeedback.selectionClick();
                         final prev = DateTime(selMonth.year, selMonth.month - 1, 1);
                         expenseProvider.setSelectedMonth(prev);
                         context.read<ReportsProvider>().setSelectedMonth(prev);
@@ -305,6 +307,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       padding: EdgeInsets.zero,
                       constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                       onPressed: isCurrentMonth ? null : () {
+                        HapticFeedback.selectionClick();
                         final next = DateTime(selMonth.year, selMonth.month + 1, 1);
                         expenseProvider.setSelectedMonth(next);
                         context.read<ReportsProvider>().setSelectedMonth(next);
@@ -680,6 +683,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     final category = categoryProvider.getCategoryById(expense.categoryId);
 
                     return ExpenseTile(
+                      key: ValueKey('expense_${expense.id}'),
                       expense: expense,
                       category: category,
                       currencySymbol: currency,
