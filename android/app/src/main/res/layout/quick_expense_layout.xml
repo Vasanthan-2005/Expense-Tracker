@@ -14,6 +14,7 @@
         android:layout_height="wrap_content">
 
         <TextView
+            android:id="@+id/tv_quick_expense_title"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_centerVertical="true"
@@ -40,6 +41,7 @@
 
     <!-- Amount Input Field -->
     <LinearLayout
+        android:id="@+id/container_amount_input"
         android:layout_width="match_parent"
         android:layout_height="50dp"
         android:background="@drawable/bg_input"
@@ -49,6 +51,7 @@
         android:paddingEnd="14dp">
 
         <TextView
+            android:id="@+id/tv_currency_symbol"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="₹ "
@@ -77,6 +80,7 @@
 
     <!-- Payment Method Selection -->
     <TextView
+        android:id="@+id/tv_payment_method_label"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="Payment Method"
@@ -89,6 +93,7 @@
         android:layout_height="6dp" />
 
     <LinearLayout
+        android:id="@+id/payment_container"
         android:layout_width="match_parent"
         android:layout_height="36dp"
         android:orientation="horizontal">
@@ -100,8 +105,7 @@
             android:layout_weight="1"
             android:text="UPI"
             android:textSize="11sp"
-            android:textColor="#FFFFFF"
-            android:backgroundTint="#6366F1"
+            android:textStyle="bold"
             android:layout_marginEnd="4dp" />
 
         <Button
@@ -111,8 +115,7 @@
             android:layout_weight="1"
             android:text="Cash"
             android:textSize="11sp"
-            android:textColor="#94A3B8"
-            android:backgroundTint="#0F172A"
+            android:textStyle="bold"
             android:layout_marginStart="4dp" />
     </LinearLayout>
 
@@ -122,6 +125,7 @@
 
     <!-- Select Category Title -->
     <TextView
+        android:id="@+id/tv_category_label"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="Select Category"
@@ -151,6 +155,7 @@
 
     <!-- Description Input Field -->
     <LinearLayout
+        android:id="@+id/container_desc_input"
         android:layout_width="match_parent"
         android:layout_height="40dp"
         android:background="@drawable/bg_input"

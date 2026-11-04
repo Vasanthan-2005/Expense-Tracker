@@ -75,10 +75,16 @@ class ExpenseProvider with ChangeNotifier {
     try {
       final now = DateTime.now();
       final todayIso = "${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}";
-      final monday = now.subtract(Duration(days: now.weekday - 1));
-      final sunday = monday.add(const Duration(days: 6));
-      final weekStartIso = "${monday.year.toString().padLeft(4, '0')}-${monday.month.toString().padLeft(2, '0')}-${monday.day.toString().padLeft(2, '0')}";
-      final weekEndIso = "${sunday.year.toString().padLeft(4, '0')}-${sunday.month.toString().padLeft(2, '0')}-${sunday.day.toString().padLeft(2, '0')}";
+      
+      // Sunday is the start of the week:
+      // In Dart, weekday is 1 (Monday) to 7 (Sunday).
+      // Sunday (7) -> daysSinceSunday = 7 % 7 = 0 (Sunday is the start of the current week).
+      // Monday (1) -> daysSinceSunday = 1 % 7 = 1, etc.
+      final daysSinceSunday = now.weekday % 7;
+      final sunday = DateTime(now.year, now.month, now.day).subtract(Duration(days: daysSinceSunday));
+      final saturday = sunday.add(const Duration(days: 6));
+      final weekStartIso = "${sunday.year.toString().padLeft(4, '0')}-${sunday.month.toString().padLeft(2, '0')}-${sunday.day.toString().padLeft(2, '0')}";
+      final weekEndIso = "${saturday.year.toString().padLeft(4, '0')}-${saturday.month.toString().padLeft(2, '0')}-${saturday.day.toString().padLeft(2, '0')}";
 
       final selYearStr = _selectedMonth.year.toString().padLeft(4, '0');
       final selMonthStr = _selectedMonth.month.toString().padLeft(2, '0');
@@ -114,7 +120,6 @@ class ExpenseProvider with ChangeNotifier {
       notifyListeners();
     }
   }
-
 
   Future<void> addExpense(Expense expense) async {
     await DatabaseHelper.instance.insertExpense(expense);

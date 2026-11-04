@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/database/database_helper.dart';
@@ -15,6 +16,13 @@ import '../../widgets/custom_chart.dart';
 import '../../widgets/empty_state.dart';
 import '../income/add_edit_income_modal.dart';
 
+enum ReportChartType {
+  donut,
+  bar,
+  trend,
+  pie,
+}
+
 class ReportsScreen extends StatefulWidget {
   const ReportsScreen({super.key});
 
@@ -25,8 +33,89 @@ class ReportsScreen extends StatefulWidget {
 class _ReportsScreenState extends State<ReportsScreen> {
   ExpenseProvider? _expenseProvider;
   AccountProvider? _accountProvider;
-  bool _isPieChart = true;
+  ReportChartType _chartType = ReportChartType.donut;
   String _selectedReportType = 'expense'; // 'expense', 'income', 'transfer'
+
+  Widget _buildChartTypeDropdown(ThemeData theme, {bool isIncome = false}) {
+    final items = <DropdownMenuItem<ReportChartType>>[
+      const DropdownMenuItem(
+        value: ReportChartType.donut,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.donut_large_rounded, size: 16, color: Color(0xFF10B981)),
+            SizedBox(width: 8),
+            Text('Donut Chart', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+          ],
+        ),
+      ),
+      const DropdownMenuItem(
+        value: ReportChartType.bar,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.bar_chart_rounded, size: 16, color: Color(0xFF38BDF8)),
+            SizedBox(width: 8),
+            Text('Bar Graph', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+          ],
+        ),
+      ),
+      if (!isIncome)
+        const DropdownMenuItem(
+          value: ReportChartType.trend,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.show_chart_rounded, size: 16, color: Color(0xFFF59E0B)),
+              SizedBox(width: 8),
+              Text('Daily Trend', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+            ],
+          ),
+        ),
+      const DropdownMenuItem(
+        value: ReportChartType.pie,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.pie_chart_rounded, size: 16, color: Color(0xFF6366F1)),
+            SizedBox(width: 8),
+            Text('Pie Chart', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+          ],
+        ),
+      ),
+    ];
+
+    final effectiveValue = (isIncome && _chartType == ReportChartType.trend)
+        ? ReportChartType.donut
+        : _chartType;
+
+    return Container(
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: theme.dividerColor.withValues(alpha: 0.4)),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<ReportChartType>(
+          value: effectiveValue,
+          isDense: true,
+          icon: const Icon(Icons.arrow_drop_down_rounded, size: 20),
+          borderRadius: BorderRadius.circular(14),
+          items: items,
+          onChanged: (val) {
+            if (val != null) {
+              HapticFeedback.selectionClick();
+              setState(() {
+                _chartType = val;
+              });
+            }
+          },
+        ),
+      ),
+    );
+  }
 
   @override
   void initState() {
@@ -470,12 +559,26 @@ class _ReportsScreenState extends State<ReportsScreen> {
       );
     }
 
+    final netCashFlow = summary.totalIncomeMinor - summary.totalSpentMinor;
+    final hasIncome = summary.totalIncomeMinor > 0;
+    final savingsRate = hasIncome ? ((netCashFlow / summary.totalIncomeMinor) * 100).clamp(-100.0, 100.0) : 0.0;
+
+    // Peak day from dailyTrends
+    TrendDataPoint? peakDay;
+    if (summary.dailyTrends.isNotEmpty) {
+      for (final pt in summary.dailyTrends) {
+        if (peakDay == null || pt.totalMinorUnits > peakDay.totalMinorUnits) {
+          peakDay = pt;
+        }
+      }
+    }
+
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Total Spendings Card
+          // 1. Total Spendings Card
           Card(
             elevation: 0,
             color: const Color(0xFFEF4444).withValues(alpha: 0.1),
@@ -526,7 +629,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
           ),
           const SizedBox(height: 16),
 
-          // Category Breakdown Chart (Pie / Donut)
+          // 2. Meaningful Visual Analytics Card (Bar Graph / Donut / Trend / Pie)
           Card(
             elevation: 1,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -538,60 +641,80 @@ class _ReportsScreenState extends State<ReportsScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        'Category Breakdown',
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.bold,
+                      Flexible(
+                        child: Text(
+                          _chartType == ReportChartType.trend ? 'Daily Spending Trend' : 'Spending Analytics',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.bold,
+                          ),
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      SegmentedButton<bool>(
-                        showSelectedIcon: false,
-                        segments: const [
-                          ButtonSegment<bool>(
-                            value: true,
-                            icon: Icon(Icons.pie_chart_rounded, size: 16),
-                            tooltip: 'Pie Chart',
-                          ),
-                          ButtonSegment<bool>(
-                            value: false,
-                            icon: Icon(Icons.donut_large_rounded, size: 16),
-                            tooltip: 'Donut Chart',
-                          ),
-                        ],
-                        selected: {_isPieChart},
-                        onSelectionChanged: (val) {
-                          setState(() {
-                            _isPieChart = val.first;
-                          });
-                        },
-                        style: SegmentedButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                      ),
+                      const SizedBox(width: 8),
+                      _buildChartTypeDropdown(theme, isIncome: false),
                     ],
                   ),
                   const SizedBox(height: 16),
                   Center(
-                    child: _isPieChart
-                        ? CategoryPieChart(
-                            categories: summary.categoryBreakdown,
-                            currencySymbol: currency,
-                            size: 200,
-                          )
-                        : CategoryDonutChart(
-                            categories: summary.categoryBreakdown,
-                            currencySymbol: currency,
-                            size: 200,
-                          ),
+                    child: Builder(
+                      builder: (context) {
+                        switch (_chartType) {
+                          case ReportChartType.donut:
+                            return CategoryDonutChart(
+                              categories: summary.categoryBreakdown,
+                              currencySymbol: currency,
+                              size: 200,
+                            );
+                          case ReportChartType.bar:
+                            return CategoryBarChart(
+                              categories: summary.categoryBreakdown,
+                              currencySymbol: currency,
+                              height: 220,
+                            );
+                          case ReportChartType.trend:
+                            return SpendingLineChart(
+                              trends: summary.dailyTrends,
+                              currencySymbol: currency,
+                              height: 220,
+                            );
+                          case ReportChartType.pie:
+                            return CategoryPieChart(
+                              categories: summary.categoryBreakdown,
+                              currencySymbol: currency,
+                              size: 200,
+                            );
+                        }
+                      },
+                    ),
                   ),
+                  if (_chartType == ReportChartType.trend && peakDay != null && peakDay.totalMinorUnits > 0) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.flash_on_rounded, size: 14, color: Color(0xFFF59E0B)),
+                          const SizedBox(width: 4),
+                          Text(
+                            'Peak Day: ${peakDay.label} (${CurrencyFormatter.formatPaise(peakDay.totalMinorUnits, symbol: currency)})',
+                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
           ),
           const SizedBox(height: 16),
 
-          // Categories Breakdown List
+          // 3. Category Wise Spendings List
           if (summary.categoryBreakdown.isNotEmpty) ...[
             Text(
               'CATEGORIES BREAKDOWN (${summary.categoryBreakdown.length})',
@@ -674,6 +797,160 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 ),
               );
             }),
+            const SizedBox(height: 20),
+          ],
+
+          // 4. Financial Health Metrics: Daily Average & Highest Expense (at bottom)
+          Row(
+            children: [
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: theme.dividerColor.withValues(alpha: 0.3)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.calendar_today_rounded, size: 14, color: theme.colorScheme.primary),
+                          const SizedBox(width: 6),
+                          const Text('Daily Average', style: TextStyle(fontSize: 11, color: Colors.grey, fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          CurrencyFormatter.formatPaise(summary.dailyAverageMinor.round(), symbol: currency),
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: theme.dividerColor.withValues(alpha: 0.3)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.trending_up_rounded, size: 14, color: Color(0xFFF59E0B)),
+                          const SizedBox(width: 6),
+                          const Text('Highest Expense', style: TextStyle(fontSize: 11, color: Colors.grey, fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          CurrencyFormatter.formatPaise(summary.highestExpenseMinor, symbol: currency),
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          // 5. Net Cash Flow & Savings Indicator (at bottom when income exists)
+          if (hasIncome) ...[
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.35),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: (netCashFlow >= 0 ? const Color(0xFF10B981) : const Color(0xFFF59E0B)).withValues(alpha: 0.25),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            netCashFlow >= 0 ? Icons.savings_rounded : Icons.warning_amber_rounded,
+                            size: 16,
+                            color: netCashFlow >= 0 ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            netCashFlow >= 0 ? 'Net Savings' : 'Deficit',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13,
+                              color: netCashFlow >= 0 ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: (netCashFlow >= 0 ? const Color(0xFF10B981) : const Color(0xFFF59E0B)).withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          netCashFlow >= 0 ? '${savingsRate.toStringAsFixed(1)}% Saved' : '${(-savingsRate).toStringAsFixed(1)}% Over Budget',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: netCashFlow >= 0 ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Income: ${CurrencyFormatter.formatPaise(summary.totalIncomeMinor, symbol: currency)}',
+                        style: TextStyle(fontSize: 11.5, color: theme.textTheme.bodySmall?.color),
+                      ),
+                      Text(
+                        'Net: ${netCashFlow >= 0 ? "+" : ""}${CurrencyFormatter.formatPaise(netCashFlow, symbol: currency)}',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.bold,
+                          color: netCashFlow >= 0 ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: (summary.totalSpentMinor / summary.totalIncomeMinor).clamp(0.0, 1.0),
+                      minHeight: 5,
+                      backgroundColor: const Color(0xFF10B981).withValues(alpha: 0.2),
+                      color: netCashFlow >= 0 ? const Color(0xFF10B981) : const Color(0xFFEF4444),
+                    ),
+                  ),
+                ],
+              ),
+            ),
             const SizedBox(height: 16),
           ],
 
@@ -889,52 +1166,46 @@ class _ReportsScreenState extends State<ReportsScreen> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text(
-                          'Income Breakdown',
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.bold,
+                        Flexible(
+                          child: Text(
+                            'Income Breakdown',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                            ),
+                            overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        SegmentedButton<bool>(
-                          showSelectedIcon: false,
-                          segments: const [
-                            ButtonSegment<bool>(
-                              value: true,
-                              icon: Icon(Icons.pie_chart_rounded, size: 16),
-                              tooltip: 'Pie Chart',
-                            ),
-                            ButtonSegment<bool>(
-                              value: false,
-                              icon: Icon(Icons.donut_large_rounded, size: 16),
-                              tooltip: 'Donut Chart',
-                            ),
-                          ],
-                          selected: {_isPieChart},
-                          onSelectionChanged: (val) {
-                            setState(() {
-                              _isPieChart = val.first;
-                            });
-                          },
-                          style: SegmentedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                        ),
+                        const SizedBox(width: 8),
+                        _buildChartTypeDropdown(theme, isIncome: true),
                       ],
                     ),
                     const SizedBox(height: 16),
                     Center(
-                      child: _isPieChart
-                          ? CategoryPieChart(
-                              categories: summary.incomeCategoryBreakdown,
-                              currencySymbol: currency,
-                              size: 200,
-                            )
-                          : CategoryDonutChart(
-                              categories: summary.incomeCategoryBreakdown,
-                              currencySymbol: currency,
-                              size: 200,
-                            ),
+                      child: Builder(
+                        builder: (context) {
+                          switch (_chartType) {
+                            case ReportChartType.donut:
+                              return CategoryDonutChart(
+                                categories: summary.incomeCategoryBreakdown,
+                                currencySymbol: currency,
+                                size: 200,
+                              );
+                            case ReportChartType.bar:
+                              return CategoryBarChart(
+                                categories: summary.incomeCategoryBreakdown,
+                                currencySymbol: currency,
+                                height: 220,
+                              );
+                            case ReportChartType.trend:
+                            case ReportChartType.pie:
+                              return CategoryPieChart(
+                                categories: summary.incomeCategoryBreakdown,
+                                currencySymbol: currency,
+                                size: 200,
+                              );
+                          }
+                        },
+                      ),
                     ),
                   ],
                 ),

@@ -17,6 +17,7 @@ import 'account_expenses_screen.dart';
 import '../income/add_edit_income_modal.dart';
 import '../income/income_history_modal.dart';
 import '../transfer/transfer_money_modal.dart';
+import '../transfer/transfer_history_modal.dart';
 
 class AccountsScreen extends StatelessWidget {
   const AccountsScreen({super.key});
@@ -40,9 +41,55 @@ class AccountsScreen extends StatelessWidget {
             onPressed: () => IncomeHistoryModal.show(context),
           ),
           IconButton(
-            icon: const Icon(Icons.add_card_rounded),
-            tooltip: 'Add Account',
-            onPressed: () => AddEditAccountModal.show(context),
+            icon: const Icon(Icons.swap_horiz_rounded),
+            tooltip: 'Transfer History',
+            onPressed: () => TransferHistoryModal.show(context),
+          ),
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert_rounded),
+            tooltip: 'More Options',
+            onSelected: (val) {
+              if (val == 'transfers') {
+                TransferHistoryModal.show(context);
+              } else if (val == 'incomes') {
+                IncomeHistoryModal.show(context);
+              } else if (val == 'add') {
+                AddEditAccountModal.show(context);
+              }
+            },
+            itemBuilder: (ctx) => [
+              const PopupMenuItem(
+                value: 'transfers',
+                child: Row(
+                  children: [
+                    Icon(Icons.swap_horiz_rounded, size: 20, color: Color(0xFF6366F1)),
+                    SizedBox(width: 10),
+                    Text('Transfer History (Edit / Delete)'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'incomes',
+                child: Row(
+                  children: [
+                    Icon(Icons.receipt_long_rounded, size: 20, color: Color(0xFF10B981)),
+                    SizedBox(width: 10),
+                    Text('Income History'),
+                  ],
+                ),
+              ),
+              const PopupMenuDivider(),
+              const PopupMenuItem(
+                value: 'add',
+                child: Row(
+                  children: [
+                    Icon(Icons.add_card_rounded, size: 20),
+                    SizedBox(width: 10),
+                    Text('Add New Account'),
+                  ],
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -86,7 +133,7 @@ class AccountsScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 16),
 
-                  // Total Net Worth Card
+                  // Total Net Balance Card
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(16),
@@ -100,7 +147,9 @@ class AccountsScreen extends StatelessWidget {
                         end: Alignment.bottomRight,
                       ),
                       borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: theme.colorScheme.primary.withValues(alpha: 0.3)),
+                      border: Border.all(
+                        color: theme.colorScheme.primary.withValues(alpha: 0.3),
+                      ),
                     ),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -108,11 +157,22 @@ class AccountsScreen extends StatelessWidget {
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text('Total Net Balance', style: TextStyle(fontSize: 12, color: Colors.grey, fontWeight: FontWeight.bold)),
+                            const Text(
+                              'Total Net Balance',
+                              style: TextStyle(fontSize: 12, color: Colors.grey, fontWeight: FontWeight.bold),
+                            ),
                             const SizedBox(height: 2),
                             Text(
                               CurrencyFormatter.formatPaise(accountProvider.totalNetWorthPaise, symbol: currency),
                               style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 22),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Total Spendings: ${CurrencyFormatter.formatPaise(accountProvider.totalSpendingsPaise, symbol: currency)}',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.6),
+                              ),
                             ),
                           ],
                         ),
@@ -122,18 +182,35 @@ class AccountsScreen extends StatelessWidget {
                             color: theme.colorScheme.primary.withValues(alpha: 0.15),
                             borderRadius: BorderRadius.circular(12),
                           ),
-                          child: Icon(Icons.account_balance, color: theme.colorScheme.primary, size: 24),
+                          child: Icon(
+                            Icons.account_balance,
+                            color: theme.colorScheme.primary,
+                            size: 24,
+                          ),
                         ),
                       ],
                     ),
                   ),
                   const SizedBox(height: 16),
 
-                  Text(
-                    'Accounts & Live Balances',
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.bold,
-                    ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Accounts & Live Balances',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      Text(
+                        '${accounts.length} Accounts',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.7),
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 8),
 
@@ -144,6 +221,7 @@ class AccountsScreen extends StatelessWidget {
                     itemBuilder: (ctx, idx) {
                       final account = accounts[idx];
                       final liveBalancePaise = accountProvider.getAccountBalancePaise(account.id!);
+                      final spendingsPaise = accountProvider.getAccountSpendingPaise(account.id!);
                       final color = Color(account.colorValue);
 
                       return Card(
@@ -292,11 +370,25 @@ class AccountsScreen extends StatelessWidget {
                               Row(
                                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 children: [
-                                  Text(
-                                    account.isCreditCard
-                                        ? (liveBalancePaise > 0 ? 'Outstanding Credit' : 'Credit Balance')
-                                        : 'Live Balance',
-                                    style: const TextStyle(fontSize: 13, color: Colors.grey, fontWeight: FontWeight.w500),
+                                  Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        account.isCreditCard
+                                            ? (liveBalancePaise > 0 ? 'Outstanding Credit' : 'Credit Balance')
+                                            : 'Live Balance',
+                                        style: const TextStyle(fontSize: 13, color: Colors.grey, fontWeight: FontWeight.w500),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        'Spent: ${CurrencyFormatter.formatPaise(spendingsPaise, symbol: currency)}',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.6),
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                   Text(
                                     CurrencyFormatter.formatPaise(liveBalancePaise, symbol: currency),

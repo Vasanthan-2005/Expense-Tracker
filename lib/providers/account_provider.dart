@@ -24,6 +24,15 @@ class AccountProvider with ChangeNotifier {
   /// Historical closing balances for selected month
   Map<int, int> _historicalClosingBalances = {};
 
+  /// Overall total spendings (expenses) for every account
+  Map<int, int> _overallAccountSpendings = {};
+
+  /// Monthly spendings (expenses) for selected month
+  Map<int, int> _monthlyAccountSpendings = {};
+
+  /// Transaction statistics (counts & volumes) for every account
+  Map<int, Map<String, int>> _accountTransactionStats = {};
+
   Account? _defaultAccount;
   List<Income> _recentIncomes = [];
   List<Transfer> _recentTransfers = [];
@@ -147,6 +156,58 @@ class AccountProvider with ChangeNotifier {
     return _overallAddedBalances[accountId] ?? 0;
   }
 
+  /// Returns the spendings (expenses) for the account based on its balance mode
+  /// (monthly spendings if monthly mode, overall spendings if overall mode).
+  int getAccountSpendingPaise(int accountId) {
+    final account = _accounts.firstWhere(
+      (a) => a.id == accountId,
+      orElse: () => _accounts.isEmpty
+          ? throw StateError('No accounts loaded')
+          : _accounts.first,
+    );
+    if (account.balanceMode == AccountBalanceMode.monthly) {
+      return _monthlyAccountSpendings[accountId] ?? 0;
+    }
+    return _overallAccountSpendings[accountId] ?? 0;
+  }
+
+  /// Returns the raw overall (all-time) spendings for an account
+  int getOverallAccountSpendingPaise(int accountId) {
+    return _overallAccountSpendings[accountId] ?? 0;
+  }
+
+  /// Returns the monthly spendings for the selected month for an account
+  int getMonthlyAccountSpendingPaise(int accountId) {
+    return _monthlyAccountSpendings[accountId] ?? 0;
+  }
+
+  /// Returns the sum of spendings across all accounts
+  int get totalSpendingsPaise {
+    return _accounts.fold(0, (sum, acc) => sum + getAccountSpendingPaise(acc.id!));
+  }
+
+  /// Transaction stats map for account
+  Map<String, int> getAccountTransactionStats(int accountId) {
+    return _accountTransactionStats[accountId] ?? {
+      'totalCount': 0,
+      'totalVolumePaise': 0,
+      'expenseCount': 0,
+      'expenseTotalPaise': 0,
+      'incomeCount': 0,
+      'incomeTotalPaise': 0,
+      'transferCount': 0,
+      'transferTotalPaise': 0,
+    };
+  }
+
+  int getAccountTransactionCount(int accountId) {
+    return _accountTransactionStats[accountId]?['totalCount'] ?? 0;
+  }
+
+  int getAccountTransactionVolumePaise(int accountId) {
+    return _accountTransactionStats[accountId]?['totalVolumePaise'] ?? 0;
+  }
+
   AccountProvider() {
     refreshAccounts();
   }
@@ -169,11 +230,13 @@ class AccountProvider with ChangeNotifier {
         db.getAccountMonthlyAddedBalances(_selectedBalanceYear, _selectedBalanceMonth),
         db.getAccountCumulativeAddedBalances(_selectedBalanceYear, _selectedBalanceMonth),
         db.getAccountClosingBalancesForMonth(_selectedBalanceYear, _selectedBalanceMonth),
+        db.getAccountMonthlySpendings(_selectedBalanceYear, _selectedBalanceMonth),
       ]);
       _monthlyAccountBalances = results[0];
       _monthlyAddedBalances = results[1];
       _overallAddedBalances = results[2];
       _historicalClosingBalances = results[3];
+      _monthlyAccountSpendings = results[4];
     } catch (e) {
       debugPrint('Error refreshing monthly balances: $e');
     }
@@ -244,6 +307,8 @@ class AccountProvider with ChangeNotifier {
         db.getDefaultAccount(),
         db.getIncomes(limit: 10),
         db.getTransfers(limit: 10),
+        db.getAccountTotalSpendings(),
+        db.getAccountTransactionStats(),
       ]);
 
       _accounts = results[0] as List<Account>;
@@ -252,6 +317,8 @@ class AccountProvider with ChangeNotifier {
       _defaultAccount = results[3] as Account?;
       _recentIncomes = results[4] as List<Income>;
       _recentTransfers = results[5] as List<Transfer>;
+      _overallAccountSpendings = results[6] as Map<int, int>;
+      _accountTransactionStats = results[7] as Map<int, Map<String, int>>;
       await _refreshMonthlyBalances();
       await refreshMonthlyIncomes();
     } catch (e) {

@@ -174,7 +174,8 @@ class _TransferMoneyScreenState extends State<TransferMoneyScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final settings = context.watch<SettingsProvider>();
-    final accounts = context.watch<AccountProvider>().accounts;
+    final accountProvider = context.watch<AccountProvider>();
+    final accounts = accountProvider.accounts;
 
     return Scaffold(
       appBar: AppBar(
@@ -244,7 +245,11 @@ class _TransferMoneyScreenState extends State<TransferMoneyScreen> {
                       items: accounts.map((acc) {
                         return DropdownMenuItem<int>(
                           value: acc.id,
-                          child: Text(acc.name, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                          child: Text(
+                            acc.name,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                          ),
                         );
                       }).toList(),
                       onChanged: (val) {
@@ -272,7 +277,11 @@ class _TransferMoneyScreenState extends State<TransferMoneyScreen> {
                       items: accounts.map((acc) {
                         return DropdownMenuItem<int>(
                           value: acc.id,
-                          child: Text(acc.name, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                          child: Text(
+                            acc.name,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                          ),
                         );
                       }).toList(),
                       onChanged: (val) {
