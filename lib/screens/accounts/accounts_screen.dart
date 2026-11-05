@@ -30,6 +30,7 @@ class AccountsScreen extends StatelessWidget {
 
     final accounts = accountProvider.accounts;
     final currency = settings.currencySymbol;
+    final isSpendingsMode = settings.isAccountSpendingsMode;
 
     return Scaffold(
       appBar: AppBar(
@@ -133,22 +134,22 @@ class AccountsScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 16),
 
-                  // Total Net Balance Card
+                  // Total Net Balance / Spendings Card
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(16),
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
                         colors: [
-                          theme.colorScheme.primary.withValues(alpha: 0.15),
-                          theme.colorScheme.secondary.withValues(alpha: 0.08),
+                          (isSpendingsMode ? const Color(0xFFEF4444) : theme.colorScheme.primary).withValues(alpha: 0.15),
+                          (isSpendingsMode ? const Color(0xFFF59E0B) : theme.colorScheme.secondary).withValues(alpha: 0.08),
                         ],
                         begin: Alignment.topLeft,
                         end: Alignment.bottomRight,
                       ),
                       borderRadius: BorderRadius.circular(18),
                       border: Border.all(
-                        color: theme.colorScheme.primary.withValues(alpha: 0.3),
+                        color: (isSpendingsMode ? const Color(0xFFEF4444) : theme.colorScheme.primary).withValues(alpha: 0.3),
                       ),
                     ),
                     child: Row(
@@ -157,18 +158,27 @@ class AccountsScreen extends StatelessWidget {
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text(
-                              'Total Net Balance',
-                              style: TextStyle(fontSize: 12, color: Colors.grey, fontWeight: FontWeight.bold),
+                            Text(
+                              isSpendingsMode ? 'Total Spendings Across Accounts' : 'Total Net Balance',
+                              style: const TextStyle(fontSize: 12, color: Colors.grey, fontWeight: FontWeight.bold),
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              CurrencyFormatter.formatPaise(accountProvider.totalNetWorthPaise, symbol: currency),
-                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 22),
+                              CurrencyFormatter.formatPaise(
+                                isSpendingsMode ? accountProvider.totalSpendingsPaise : accountProvider.totalNetWorthPaise,
+                                symbol: currency,
+                              ),
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 22,
+                                color: isSpendingsMode ? const Color(0xFFEF4444) : null,
+                              ),
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              'Total Spendings: ${CurrencyFormatter.formatPaise(accountProvider.totalSpendingsPaise, symbol: currency)}',
+                              isSpendingsMode
+                                  ? '${accounts.length} active accounts tracked'
+                                  : 'Total Spendings: ${CurrencyFormatter.formatPaise(accountProvider.totalSpendingsPaise, symbol: currency)}',
                               style: TextStyle(
                                 fontSize: 11,
                                 color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.6),
@@ -179,12 +189,12 @@ class AccountsScreen extends StatelessWidget {
                         Container(
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
-                            color: theme.colorScheme.primary.withValues(alpha: 0.15),
+                            color: (isSpendingsMode ? const Color(0xFFEF4444) : theme.colorScheme.primary).withValues(alpha: 0.15),
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: Icon(
-                            Icons.account_balance,
-                            color: theme.colorScheme.primary,
+                            isSpendingsMode ? Icons.shopping_bag_outlined : Icons.account_balance,
+                            color: isSpendingsMode ? const Color(0xFFEF4444) : theme.colorScheme.primary,
                             size: 24,
                           ),
                         ),
@@ -197,7 +207,7 @@ class AccountsScreen extends StatelessWidget {
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Text(
-                        'Accounts & Live Balances',
+                        isSpendingsMode ? 'Accounts & Spendings' : 'Accounts & Live Balances',
                         style: theme.textTheme.titleMedium?.copyWith(
                           fontWeight: FontWeight.bold,
                         ),
@@ -374,14 +384,20 @@ class AccountsScreen extends StatelessWidget {
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        account.isCreditCard
-                                            ? (liveBalancePaise > 0 ? 'Outstanding Credit' : 'Credit Balance')
-                                            : 'Live Balance',
+                                        isSpendingsMode
+                                            ? (account.balanceMode == AccountBalanceMode.monthly
+                                                ? 'This Month\'s Spendings'
+                                                : 'Total Spendings')
+                                            : (account.isCreditCard
+                                                ? (liveBalancePaise > 0 ? 'Outstanding Credit' : 'Credit Balance')
+                                                : 'Live Balance'),
                                         style: const TextStyle(fontSize: 13, color: Colors.grey, fontWeight: FontWeight.w500),
                                       ),
                                       const SizedBox(height: 2),
                                       Text(
-                                        'Spent: ${CurrencyFormatter.formatPaise(spendingsPaise, symbol: currency)}',
+                                        isSpendingsMode
+                                            ? '${accountProvider.getAccountTransactionCount(account.id!)} expenses recorded'
+                                            : 'Spent: ${CurrencyFormatter.formatPaise(spendingsPaise, symbol: currency)}',
                                         style: TextStyle(
                                           fontSize: 11.5,
                                           color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.6),
@@ -391,19 +407,24 @@ class AccountsScreen extends StatelessWidget {
                                     ],
                                   ),
                                   Text(
-                                    CurrencyFormatter.formatPaise(liveBalancePaise, symbol: currency),
+                                    CurrencyFormatter.formatPaise(
+                                      isSpendingsMode ? spendingsPaise : liveBalancePaise,
+                                      symbol: currency,
+                                    ),
                                     style: TextStyle(
                                       fontSize: 20,
                                       fontWeight: FontWeight.bold,
-                                      color: account.isCreditCard
-                                          ? (liveBalancePaise > 0 ? const Color(0xFFF59E0B) : const Color(0xFF10B981))
-                                          : (liveBalancePaise >= 0 ? color : theme.colorScheme.error),
+                                      color: isSpendingsMode
+                                          ? const Color(0xFFEF4444)
+                                          : (account.isCreditCard
+                                              ? (liveBalancePaise > 0 ? const Color(0xFFF59E0B) : const Color(0xFF10B981))
+                                              : (liveBalancePaise >= 0 ? color : theme.colorScheme.error)),
                                     ),
                                   ),
                                 ],
                               ),
-                              // Credit Card Settled Module
-                              if (account.isCreditCard)
+                              // Credit Card Settled Module (only in balance mode)
+                              if (account.isCreditCard && !isSpendingsMode)
                                 Padding(
                                   padding: const EdgeInsets.only(top: 12),
                                   child: Container(
@@ -495,8 +516,9 @@ class AccountsScreen extends StatelessWidget {
                                     ),
                                   ),
                                 ),
-                              // Quick Credit Buttons
-                              Builder(builder: (context) {
+                              // Quick Credit Buttons (only in balance mode)
+                              if (!isSpendingsMode)
+                                Builder(builder: (context) {
                                 final sp = context.watch<SettingsProvider>();
                                 final lowerName = account.name.toLowerCase();
                                 final isSalaryAcc = lowerName.contains('salary');

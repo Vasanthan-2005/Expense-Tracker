@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:expense_tracker/models/app_settings.dart';
@@ -9,6 +10,8 @@ import 'package:expense_tracker/models/transfer.dart';
 import 'package:expense_tracker/models/report_summary.dart';
 import 'package:expense_tracker/core/database/database_helper.dart';
 import 'package:expense_tracker/providers/account_provider.dart';
+import 'package:expense_tracker/providers/settings_provider.dart';
+import 'package:expense_tracker/screens/accounts/accounts_screen.dart';
 import 'package:expense_tracker/widgets/custom_chart.dart';
 
 void main() {
@@ -252,6 +255,55 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byType(SpendingLineChart), findsOneWidget);
+    });
+
+    testWidgets('5. AccountsScreen strictly obeys spendings mode and hides all balance info', (WidgetTester tester) async {
+      await tester.runAsync(() async {
+        final settingsProvider = SettingsProvider();
+        await settingsProvider.loadSettings();
+        await settingsProvider.setAccountDisplayMode('spendings');
+
+        final accountProvider = AccountProvider();
+        await accountProvider.refreshAccounts();
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<SettingsProvider>.value(value: settingsProvider),
+              ChangeNotifierProvider<AccountProvider>.value(value: accountProvider),
+            ],
+            child: const MaterialApp(
+              home: AccountsScreen(),
+            ),
+          ),
+        );
+        await Future.delayed(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        // In spendings mode:
+        // 1. Hero card title shows spendings, NOT net balance
+        expect(find.text('Total Spendings Across Accounts'), findsOneWidget);
+        expect(find.text('Total Net Balance'), findsNothing);
+
+        // 2. Section header shows spendings, NOT live balances
+        expect(find.text('Accounts & Spendings'), findsOneWidget);
+        expect(find.text('Accounts & Live Balances'), findsNothing);
+
+        // 3. Account card shows Total Spendings / This Month's Spendings, NOT Live Balance or Outstanding Credit
+        expect(find.text('Live Balance'), findsNothing);
+        expect(find.text('Outstanding Credit'), findsNothing);
+        expect(find.text('Credit to Settle'), findsNothing);
+        expect(find.text('Credit Settled'), findsNothing);
+
+        // 4. Now switch to balance mode
+        await settingsProvider.setAccountDisplayMode('balance');
+        await Future.delayed(const Duration(milliseconds: 300));
+        await tester.pump();
+
+        expect(find.text('Total Net Balance'), findsOneWidget);
+        expect(find.text('Accounts & Live Balances'), findsOneWidget);
+        expect(find.text('Live Balance'), findsWidgets);
+      });
     });
   });
 }
