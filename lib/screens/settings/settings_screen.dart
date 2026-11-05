@@ -1220,6 +1220,66 @@ class _SettingsScreenState extends State<SettingsScreen>
                           onChanged: (enabled) => sp.setAccountsSectionEnabled(enabled),
                         ),
                         if (isAccountsEnabled) ...[
+                          const Divider(height: 1),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.all(8),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF6366F1).withValues(alpha: 0.15),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: const Icon(Icons.display_settings_rounded, color: Color(0xFF6366F1), size: 20),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    const Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            'Account Display Mode',
+                                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                                          ),
+                                          SizedBox(height: 2),
+                                          Text(
+                                            'Show either balance or spendings on account cards',
+                                            style: TextStyle(fontSize: 11.5, color: Colors.grey),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: SegmentedButton<String>(
+                                    segments: const [
+                                      ButtonSegment<String>(
+                                        value: 'balance',
+                                        icon: Icon(Icons.account_balance_wallet_outlined, size: 16),
+                                        label: Text('Show Balance'),
+                                      ),
+                                      ButtonSegment<String>(
+                                        value: 'spendings',
+                                        icon: Icon(Icons.shopping_bag_outlined, size: 16),
+                                        label: Text('Show Spendings'),
+                                      ),
+                                    ],
+                                    selected: {sp.accountDisplayMode},
+                                    onSelectionChanged: (newSelection) {
+                                      sp.setAccountDisplayMode(newSelection.first);
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
 
                           const Divider(height: 1),
                           ListTile(

@@ -1977,9 +1977,9 @@ class DatabaseHelper {
 
       // Re-seed settings
       final defaultSettings = AppSettings();
-      defaultSettings.toMap().forEach((key, value) async {
-        await txn.insert('settings', {'key': key, 'value': value});
-      });
+      for (final entry in defaultSettings.toMap().entries) {
+        await txn.insert('settings', {'key': entry.key, 'value': entry.value});
+      }
     });
   }
 }
