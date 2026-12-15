@@ -230,7 +230,7 @@ class SettingsProvider with ChangeNotifier {
   }
 
   Future<void> setBackendUrl(String url) async {
-    final trimmed = url.trim().replaceAll(RegExp(r'/+$'), '');
+    final trimmed = url.trim().replaceAll(RegExp(r'/+$'), '').replaceFirst(RegExp(r'/api$'), '');
     final cleanUrl = trimmed.isEmpty ? AppSettings.defaultBackendUrl : trimmed;
     _settings = _settings.copyWith(backendUrl: cleanUrl);
     notifyListeners();
