@@ -10,7 +10,7 @@ import { normalizeAccountPayload } from '../services/syncService.js';
 import { allocateNextLocalId, ensureSeededIfEmpty } from '../utils/defaults.js';
 
 export const listAccounts = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   await ensureSeededIfEmpty({ Account, Category }, workspaceId);
 
   const year = req.query.year ? Number(req.query.year) : undefined;
@@ -36,7 +36,7 @@ export const listAccounts = asyncHandler(async (req, res) => {
 });
 
 export const createAccount = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
   const nextId = await allocateNextLocalId(Account, workspaceId);
   const normalized = normalizeAccountPayload(req.body, nextId);
 
@@ -54,7 +54,7 @@ export const createAccount = asyncHandler(async (req, res) => {
 });
 
 export const updateAccount = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const existing = await Account.findOne({ workspaceId, localId }).lean();
   if (!existing) {
@@ -83,7 +83,7 @@ export const updateAccount = asyncHandler(async (req, res) => {
 });
 
 export const setDefaultAccount = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
 
   await Account.updateMany({ workspaceId }, { $set: { isDefault: false } });
@@ -100,7 +100,7 @@ export const setDefaultAccount = asyncHandler(async (req, res) => {
 });
 
 export const setAccountBalanceMode = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const balanceMode = req.body?.balanceMode === 'monthly' ? 'monthly' : 'overall';
 
@@ -117,7 +117,7 @@ export const setAccountBalanceMode = asyncHandler(async (req, res) => {
 });
 
 export const deleteAccount = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
 
   const count = await Account.countDocuments({ workspaceId });

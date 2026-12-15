@@ -8,7 +8,7 @@ import { normalizeCategoryPayload } from '../services/syncService.js';
 import { allocateNextLocalId, ensureSeededIfEmpty } from '../utils/defaults.js';
 
 export const listCategories = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   await ensureSeededIfEmpty({ Account, Category }, workspaceId);
 
   const filter = { workspaceId };
@@ -24,7 +24,7 @@ export const listCategories = asyncHandler(async (req, res) => {
 });
 
 export const createCategory = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
   const nextId = await allocateNextLocalId(Category, workspaceId);
   const catType = req.body?.type === 'income' ? 'income' : 'expense';
 
@@ -49,7 +49,7 @@ export const createCategory = asyncHandler(async (req, res) => {
 });
 
 export const updateCategory = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const existing = await Category.findOne({ workspaceId, localId }).lean();
   if (!existing) {
@@ -71,7 +71,7 @@ export const updateCategory = asyncHandler(async (req, res) => {
 });
 
 export const updateCategoryBudget = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const rawBudget = req.body?.monthlyBudget;
   const monthlyBudget =
@@ -90,7 +90,7 @@ export const updateCategoryBudget = asyncHandler(async (req, res) => {
 });
 
 export const deleteCategory = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const target = await Category.findOne({ workspaceId, localId }).lean();
   if (!target) {

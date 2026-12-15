@@ -1,5 +1,17 @@
 import { Router } from 'express';
 import { getHealth } from '../controllers/healthController.js';
+import {
+  registerUser,
+  loginUser,
+  resetWithMaster,
+  getCurrentUser,
+} from '../controllers/authController.js';
+import {
+  adminLogin,
+  listUsersWithStats,
+  resetUserCredentialsByAdmin,
+  deleteUserByAdmin,
+} from '../controllers/adminController.js';
 import { syncBatch, syncSnapshot, getSyncStatus } from '../controllers/syncController.js';
 import { getDashboard } from '../controllers/dashboardController.js';
 import {
@@ -36,53 +48,66 @@ import {
   deleteCategory,
 } from '../controllers/categoryController.js';
 import { getSettings, updateSettings } from '../controllers/settingController.js';
+import { requireAdmin, requireAuth } from '../middleware/auth.js';
 
 const router = Router();
 
-// Health & Sync
+// Public Health & Authentication endpoints
 router.get('/health', getHealth);
-router.post('/sync/batch', syncBatch);
-router.post('/sync/snapshot', syncSnapshot);
-router.get('/sync/status', getSyncStatus);
+router.post('/auth/register', registerUser);
+router.post('/auth/login', loginUser);
+router.post('/auth/reset-with-master', resetWithMaster);
+router.get('/auth/me', requireAuth, getCurrentUser);
 
-// Dashboard & Reports Analytics
-router.get('/dashboard', getDashboard);
+// Master Admin Authentication & User-level Management
+router.post('/admin/login', adminLogin);
+router.get('/admin/users', requireAdmin, listUsersWithStats);
+router.post('/admin/users/:userId/reset-credentials', requireAdmin, resetUserCredentialsByAdmin);
+router.delete('/admin/users/:userId', requireAdmin, deleteUserByAdmin);
 
-// Expenses
-router.get('/expenses', listExpenses);
-router.post('/expenses', createExpenses);
-router.put('/expenses/:localId', updateExpense);
-router.delete('/expenses/:localId', deleteExpense);
+// Protected Sync endpoints (scoped to user workspace for mobile, or admin-selected workspace)
+router.post('/sync/batch', requireAuth, syncBatch);
+router.post('/sync/snapshot', requireAuth, syncSnapshot);
+router.get('/sync/status', requireAuth, getSyncStatus);
 
-// Incomes
-router.get('/incomes', listIncomes);
-router.post('/incomes', createIncome);
-router.put('/incomes/:localId', updateIncome);
-router.delete('/incomes/:localId', deleteIncome);
+// Protected Dashboard & Reports Analytics
+router.get('/dashboard', requireAuth, getDashboard);
 
-// Transfers
-router.get('/transfers', listTransfers);
-router.post('/transfers', createTransfer);
-router.put('/transfers/:localId', updateTransfer);
-router.delete('/transfers/:localId', deleteTransfer);
+// Protected Expenses
+router.get('/expenses', requireAuth, listExpenses);
+router.post('/expenses', requireAuth, createExpenses);
+router.put('/expenses/:localId', requireAuth, updateExpense);
+router.delete('/expenses/:localId', requireAuth, deleteExpense);
 
-// Accounts
-router.get('/accounts', listAccounts);
-router.post('/accounts', createAccount);
-router.put('/accounts/:localId', updateAccount);
-router.patch('/accounts/:localId/default', setDefaultAccount);
-router.patch('/accounts/:localId/balance-mode', setAccountBalanceMode);
-router.delete('/accounts/:localId', deleteAccount);
+// Protected Incomes
+router.get('/incomes', requireAuth, listIncomes);
+router.post('/incomes', requireAuth, createIncome);
+router.put('/incomes/:localId', requireAuth, updateIncome);
+router.delete('/incomes/:localId', requireAuth, deleteIncome);
 
-// Categories
-router.get('/categories', listCategories);
-router.post('/categories', createCategory);
-router.put('/categories/:localId', updateCategory);
-router.patch('/categories/:localId/budget', updateCategoryBudget);
-router.delete('/categories/:localId', deleteCategory);
+// Protected Transfers
+router.get('/transfers', requireAuth, listTransfers);
+router.post('/transfers', requireAuth, createTransfer);
+router.put('/transfers/:localId', requireAuth, updateTransfer);
+router.delete('/transfers/:localId', requireAuth, deleteTransfer);
 
-// Settings
-router.get('/settings', getSettings);
-router.put('/settings', updateSettings);
+// Protected Accounts
+router.get('/accounts', requireAuth, listAccounts);
+router.post('/accounts', requireAuth, createAccount);
+router.put('/accounts/:localId', requireAuth, updateAccount);
+router.patch('/accounts/:localId/default', requireAuth, setDefaultAccount);
+router.patch('/accounts/:localId/balance-mode', requireAuth, setAccountBalanceMode);
+router.delete('/accounts/:localId', requireAuth, deleteAccount);
+
+// Protected Categories
+router.get('/categories', requireAuth, listCategories);
+router.post('/categories', requireAuth, createCategory);
+router.put('/categories/:localId', requireAuth, updateCategory);
+router.patch('/categories/:localId/budget', requireAuth, updateCategoryBudget);
+router.delete('/categories/:localId', requireAuth, deleteCategory);
+
+// Protected Settings
+router.get('/settings', requireAuth, getSettings);
+router.put('/settings', requireAuth, updateSettings);
 
 export default router;

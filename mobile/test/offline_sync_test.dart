@@ -102,6 +102,10 @@ void main() {
         ),
       ]);
 
+      await dbHelper.setLocalMetaSetting('auth_user_id', 'usr_test_1');
+      await dbHelper.setLocalMetaSetting('auth_email', 'test@example.com');
+      await dbHelper.setLocalMetaSetting('auth_token', 'test_token_123');
+
       final postedEndpoints = <String>[];
       final syncedExpenseIds = <int>[];
 
@@ -141,6 +145,9 @@ void main() {
     });
 
     test('3. SyncService preserves offline queue on network failure and recovers later', () async {
+      await dbHelper.setLocalMetaSetting('auth_user_id', 'usr_test_1');
+      await dbHelper.setLocalMetaSetting('auth_email', 'test@example.com');
+      await dbHelper.setLocalMetaSetting('auth_token', 'test_token_123');
       await dbHelper.setLocalMetaSetting('cloud_initial_sync_done', 'true');
       await dbHelper.markSyncItemsProcessed(
         (await dbHelper.getPendingSyncItems(limit: 100)).map((r) => r['id'] as int).toList(),

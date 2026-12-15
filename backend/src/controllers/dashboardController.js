@@ -6,7 +6,7 @@ import { getWorkspaceAnalytics } from '../services/analyticsService.js';
 import { ensureSeededIfEmpty } from '../utils/defaults.js';
 
 export const getDashboard = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   await ensureSeededIfEmpty({ Account, Category }, workspaceId);
 
   const year = req.query.year ? Number(req.query.year) : undefined;

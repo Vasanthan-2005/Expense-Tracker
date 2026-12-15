@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../core/database/database_helper.dart';
+import 'auth_service.dart';
 
 typedef SyncHttpPost = Future<({int statusCode, String body})> Function(
   Uri uri,
@@ -157,17 +158,39 @@ class SyncService with ChangeNotifier {
 
     try {
       final db = DatabaseHelper.instance;
-      final settings = await db.getSettings();
+      var settings = await db.getSettings();
       if (!settings.isCloudSyncEnabled || settings.backendUrl.trim().isEmpty) {
+        return false;
+      }
+
+      if (!settings.isAuthenticated) {
         return false;
       }
 
       final baseUrl = settings.backendUrl.trim().replaceAll(RegExp(r'/+$'), '');
 
+      // Complete deferred offline registration first if user registered offline
+      final pendingReg = await db.getSettingValue('auth_pending_sync');
+      if (pendingReg == 'register') {
+        final regOk = await AuthService.instance.completePendingRegistration(baseUrl);
+        if (!regOk) {
+          allSucceeded = false;
+          await _handleSyncFailure('Waiting to register user profile with server', const []);
+          return false;
+        }
+        settings = await db.getSettings();
+      }
+
+      final authToken = settings.authToken;
+      final workspaceId = settings.authUserId;
+      if (authToken == null || authToken.isEmpty || workspaceId == null || workspaceId.isEmpty) {
+        return false;
+      }
+
       // Ensure existing offline records prior to sync support are uploaded once
       final initialDone = await db.getSettingValue('cloud_initial_sync_done');
       if (initialDone != 'true') {
-        final snapshotOk = await _pushInitialSnapshot(db, baseUrl);
+        final snapshotOk = await _pushInitialSnapshot(db, baseUrl, workspaceId, authToken);
         if (!snapshotOk) {
           allSucceeded = false;
           return false;
@@ -199,7 +222,8 @@ class SyncService with ChangeNotifier {
 
         final res = await _postJson(
           Uri.parse('$baseUrl/api/sync/batch'),
-          {'workspaceId': 'default', 'items': payloadItems},
+          {'workspaceId': workspaceId, 'items': payloadItems},
+          authToken: authToken,
         );
 
         if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -255,7 +279,12 @@ class SyncService with ChangeNotifier {
     return allSucceeded;
   }
 
-  Future<bool> _pushInitialSnapshot(DatabaseHelper db, String baseUrl) async {
+  Future<bool> _pushInitialSnapshot(
+    DatabaseHelper db,
+    String baseUrl,
+    String workspaceId,
+    String authToken,
+  ) async {
     final snapshot = await db.buildSyncSnapshot();
     final accounts = snapshot['accounts'] as List<dynamic>;
     final categories = snapshot['categories'] as List<dynamic>;
@@ -268,11 +297,12 @@ class SyncService with ChangeNotifier {
     final metaRes = await _postJson(
       Uri.parse('$baseUrl/api/sync/snapshot'),
       {
-        'workspaceId': 'default',
+        'workspaceId': workspaceId,
         'accounts': accounts,
         'categories': categories,
         'settings': settings,
       },
+      authToken: authToken,
     );
     if (metaRes.statusCode < 200 || metaRes.statusCode >= 300) {
       await _handleSyncFailure('Initial metadata sync HTTP ${metaRes.statusCode}', const []);
@@ -286,7 +316,8 @@ class SyncService with ChangeNotifier {
         final chunk = records.sublist(i, end);
         final res = await _postJson(
           Uri.parse('$baseUrl/api/sync/snapshot'),
-          {'workspaceId': 'default', key: chunk},
+          {'workspaceId': workspaceId, key: chunk},
+          authToken: authToken,
         );
         if (res.statusCode < 200 || res.statusCode >= 300) {
           await _handleSyncFailure('Initial $key sync HTTP ${res.statusCode}', const []);
@@ -327,9 +358,13 @@ class SyncService with ChangeNotifier {
 
   Future<({int statusCode, String body})> _postJson(
     Uri uri,
-    Map<String, dynamic> payload,
-  ) async {
-    final headers = const {'Content-Type': 'application/json'};
+    Map<String, dynamic> payload, {
+    required String authToken,
+  }) async {
+    final headers = {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer $authToken',
+    };
     final encoded = jsonEncode(payload);
 
     if (customHttpPost != null) {
@@ -341,6 +376,7 @@ class SyncService with ChangeNotifier {
     try {
       final req = await client.postUrl(uri);
       req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $authToken');
       req.add(utf8.encode(encoded));
       final res = await req.close().timeout(const Duration(seconds: 12));
       final body = await res.transform(utf8.decoder).join();
