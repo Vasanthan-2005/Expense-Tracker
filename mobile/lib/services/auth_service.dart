@@ -80,7 +80,7 @@ class AuthService {
 
     final db = DatabaseHelper.instance;
     final hasExistingData = await db.hasExistingLocalUserData();
-    final baseUrl = settingsProvider.backendUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final baseUrl = _normalizeBaseUrl(settingsProvider.backendUrl);
 
     try {
       final res = await _postJson(
@@ -199,7 +199,7 @@ class AuthService {
     }
 
     final db = DatabaseHelper.instance;
-    final baseUrl = settingsProvider.backendUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final baseUrl = _normalizeBaseUrl(settingsProvider.backendUrl);
 
     try {
       final res = await _postJson(
@@ -312,7 +312,7 @@ class AuthService {
       return const AuthResult(success: false, message: 'New password must be at least 6 characters.');
     }
 
-    final baseUrl = settingsProvider.backendUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final baseUrl = _normalizeBaseUrl(settingsProvider.backendUrl);
     try {
       final res = await _postJson(
         Uri.parse('$baseUrl/api/auth/reset-with-master'),
@@ -408,6 +408,10 @@ class AuthService {
     }
 
     return false;
+  }
+
+  String _normalizeBaseUrl(String raw) {
+    return raw.trim().replaceAll(RegExp(r'/+$'), '').replaceFirst(RegExp(r'/api$'), '');
   }
 
   Future<void> _persistAuthenticatedSession({

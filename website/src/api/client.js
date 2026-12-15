@@ -7,19 +7,29 @@ export function setOnUnauthorized(listener) {
   unauthorizedListener = listener;
 }
 
+export function normalizeApiBaseUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return '/api';
+  if (clean === '/api' || clean.endsWith('/api')) return clean;
+  if (/^https?:\/\//i.test(clean)) {
+    return `${clean}/api`;
+  }
+  return clean;
+}
+
 export function getApiBaseUrl() {
   const saved = typeof window !== 'undefined' ? window.localStorage.getItem(API_URL_KEY) : null;
-  if (saved && saved.trim()) return saved.trim().replace(/\/+$/, '');
-  return (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
+  if (saved && saved.trim()) return normalizeApiBaseUrl(saved);
+  return normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL || '/api');
 }
 
 export function setApiBaseUrl(url) {
   if (typeof window === 'undefined') return;
-  const clean = String(url || '').trim().replace(/\/+$/, '');
-  if (!clean) {
+  const raw = String(url || '').trim();
+  if (!raw) {
     window.localStorage.removeItem(API_URL_KEY);
   } else {
-    window.localStorage.setItem(API_URL_KEY, clean);
+    window.localStorage.setItem(API_URL_KEY, normalizeApiBaseUrl(raw));
   }
 }
 

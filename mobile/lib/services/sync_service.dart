@@ -167,7 +167,10 @@ class SyncService with ChangeNotifier {
         return false;
       }
 
-      final baseUrl = settings.backendUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      final baseUrl = settings.backendUrl
+          .trim()
+          .replaceAll(RegExp(r'/+$'), '')
+          .replaceFirst(RegExp(r'/api$'), '');
 
       // Complete deferred offline registration first if user registered offline
       final pendingReg = await db.getSettingValue('auth_pending_sync');
