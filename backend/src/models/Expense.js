@@ -1,0 +1,25 @@
+import mongoose from 'mongoose';
+
+const expenseSchema = new mongoose.Schema(
+  {
+    workspaceId: { type: String, required: true, default: 'default', index: true },
+    localId: { type: Number, required: true },
+    amount: { type: Number, required: true, min: 1 },
+    categoryId: { type: Number, required: true, index: true },
+    accountId: { type: Number, default: 2, index: true },
+    note: { type: String, default: '' },
+    date: { type: String, required: true, index: true },
+    time: { type: String, required: true, default: '00:00' },
+    createdAtMs: { type: Number, default: () => Date.now() },
+    updatedAtMs: { type: Number, default: () => Date.now() },
+  },
+  {
+    timestamps: true,
+    collection: 'expenses',
+  }
+);
+
+expenseSchema.index({ workspaceId: 1, localId: 1 }, { unique: true });
+expenseSchema.index({ workspaceId: 1, date: -1, time: -1 });
+
+export const Expense = mongoose.model('Expense', expenseSchema);

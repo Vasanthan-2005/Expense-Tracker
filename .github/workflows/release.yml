@@ -12,6 +12,9 @@ jobs:
   build-and-release:
     name: Build & Publish Release APK
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
 
     steps:
       - name: Checkout repository
@@ -23,6 +26,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
           cache: 'gradle'
+          cache-dependency-path: |
+            mobile/android/**/*.gradle*
+            mobile/android/**/gradle-wrapper.properties
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -40,7 +46,7 @@ jobs:
         run: flutter analyze --no-fatal-infos
 
       - name: Run unit & widget tests
-        run: flutter test --reporter expanded
+        run: flutter test --reporter expanded -j 1
         continue-on-error: true
 
       - name: Build release APK
@@ -49,7 +55,7 @@ jobs:
       - name: Verify release APK output
         run: |
           if [ ! -f "build/app/outputs/flutter-apk/app-release.apk" ]; then
-            echo "Error: Release APK not found at build/app/outputs/flutter-apk/app-release.apk"
+            echo "Error: Release APK not found at mobile/build/app/outputs/flutter-apk/app-release.apk"
             exit 1
           fi
           ls -lh build/app/outputs/flutter-apk/app-release.apk
@@ -59,7 +65,7 @@ jobs:
         with:
           name: Release ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
-          files: build/app/outputs/flutter-apk/app-release.apk
+          files: mobile/build/app/outputs/flutter-apk/app-release.apk
           generate_release_notes: true
           draft: false
           prerelease: false
