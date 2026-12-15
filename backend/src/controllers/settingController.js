@@ -3,14 +3,14 @@ import { asyncHandler } from '../middleware/errorHandler.js';
 import { Setting } from '../models/Setting.js';
 
 export const getSettings = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const rows = await Setting.find({ workspaceId }).lean();
   const data = Object.fromEntries(rows.map((r) => [r.key, r.value]));
   res.json({ ok: true, data });
 });
 
 export const updateSettings = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const entries = req.body?.settings && typeof req.body.settings === 'object'
     ? Object.entries(req.body.settings)
     : Object.entries(req.body || {}).filter(([k]) => k !== 'workspaceId');

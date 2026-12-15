@@ -23,12 +23,15 @@ void main() {
     await DatabaseHelper.instance.clearAllData();
   });
 
-  testWidgets('Full UI Flow: Launch -> Dashboard -> Verify Navigation and FAB', (WidgetTester tester) async {
+  testWidgets('Full UI Flow: Unauthenticated shows Login -> Authenticated shows Dashboard and FAB', (WidgetTester tester) async {
     await tester.runAsync(() async {
+      final settingsProvider = SettingsProvider();
+      await settingsProvider.loadSettings();
+
       await tester.pumpWidget(
         MultiProvider(
           providers: [
-            ChangeNotifierProvider(create: (_) => SettingsProvider()),
+            ChangeNotifierProvider.value(value: settingsProvider),
             ChangeNotifierProvider(create: (_) => AccountProvider()),
             ChangeNotifierProvider(create: (_) => CategoryProvider()),
             ChangeNotifierProvider(create: (_) => ExpenseProvider()),
@@ -38,11 +41,22 @@ void main() {
         ),
       );
 
-      await Future.delayed(const Duration(milliseconds: 600));
+      await Future.delayed(const Duration(milliseconds: 400));
       await tester.pump();
 
-      // Verify Main Screen launches cleanly with AppBar title
+      // Fresh launch without auth requires Sign In / Create Account
       expect(find.text('Expense Tracker'), findsOneWidget);
+      expect(find.text('Sign In'), findsWidgets);
+
+      // Simulate completed user authentication -> MainNavigationScreen opens
+      await settingsProvider.setUserSession(
+        userId: 'usr_widget_test',
+        email: 'user@example.com',
+        name: 'Test User',
+        token: 'tok_widget_test',
+      );
+      await Future.delayed(const Duration(milliseconds: 500));
+      await tester.pump();
 
       // Verify NavigationBar Destinations
       expect(find.text('Dashboard'), findsOneWidget);

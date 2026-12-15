@@ -26,6 +26,13 @@ class DatabaseHelper {
     'cloud_last_sync_at',
     'backend_api_url',
     'cloud_sync_enabled',
+    'auth_user_id',
+    'auth_email',
+    'auth_user_name',
+    'auth_token',
+    'auth_local_pass_hash',
+    'auth_pending_sync',
+    'auth_pending_secret',
   };
 
   DatabaseHelper._internal();
@@ -2193,6 +2200,45 @@ class DatabaseHelper {
       {'key': key, 'value': value},
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  Future<Map<String, int>> getExistingLocalDataStats() async {
+    final db = await database;
+    final expCount = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM expenses')) ?? 0;
+    final incCount = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM incomes')) ?? 0;
+    final trCount = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM transfers')) ?? 0;
+    final accCount = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM accounts')) ?? 0;
+    final nonZeroBalCount = Sqflite.firstIntValue(
+          await db.rawQuery('SELECT COUNT(*) FROM accounts WHERE opening_balance != 0'),
+        ) ??
+        0;
+    final customCatCount = Sqflite.firstIntValue(
+          await db.rawQuery('SELECT COUNT(*) FROM categories WHERE is_default = 0 OR monthly_budget IS NOT NULL'),
+        ) ??
+        0;
+    return {
+      'expenses': expCount,
+      'incomes': incCount,
+      'transfers': trCount,
+      'accounts': accCount,
+      'nonZeroOpeningBalances': nonZeroBalCount,
+      'customCategories': customCatCount,
+    };
+  }
+
+  Future<bool> hasExistingLocalUserData() async {
+    final stats = await getExistingLocalDataStats();
+    return (stats['expenses'] ?? 0) > 0 ||
+        (stats['incomes'] ?? 0) > 0 ||
+        (stats['transfers'] ?? 0) > 0 ||
+        (stats['nonZeroOpeningBalances'] ?? 0) > 0 ||
+        (stats['customCategories'] ?? 0) > 0 ||
+        (stats['accounts'] ?? 0) > 4;
+  }
+
+  Future<void> prepareUserMigrationSync() async {
+    await setLocalMetaSetting('cloud_initial_sync_done', 'false');
+    _notifySyncQueueChanged();
   }
 
   // --- OFFLINE-FIRST SYNC QUEUE OPERATIONS ---

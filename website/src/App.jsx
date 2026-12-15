@@ -4,16 +4,20 @@ import {
   ChevronRight,
   FolderKanban,
   LayoutDashboard,
+  LogOut,
   Moon,
   Plus,
   Receipt,
   RefreshCw,
   Settings,
   Sun,
+  Users,
   Wallet,
 } from 'lucide-react';
-import { api } from './api/client.js';
+import { api, getAdminToken, setAdminToken, setOnUnauthorized } from './api/client.js';
 import { formatMonthYear } from './utils/formatters.js';
+import { AdminLoginPage } from './pages/AdminLoginPage.jsx';
+import { UsersOverviewPage } from './pages/UsersOverviewPage.jsx';
 import { OverviewPage } from './pages/OverviewPage.jsx';
 import { ExpensesPage } from './pages/ExpensesPage.jsx';
 import { AccountsPage } from './pages/AccountsPage.jsx';
@@ -26,7 +30,8 @@ import { AccountModal } from './components/AccountModal.jsx';
 import { CategoryModal } from './components/CategoryModal.jsx';
 
 const TABS = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'users', label: 'Users & Stats', icon: Users },
+  { id: 'overview', label: 'User Overview', icon: LayoutDashboard },
   { id: 'expenses', label: 'Expenses', icon: Receipt },
   { id: 'accounts', label: 'Accounts & Cashflow', icon: Wallet },
   { id: 'categories', label: 'Categories & Budgets', icon: FolderKanban },
@@ -35,19 +40,22 @@ const TABS = [
 
 export default function App() {
   const now = new Date();
+  const [adminToken, setTokenState] = useState(getAdminToken());
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth() + 1);
-  const [activeTab, setActiveTab] = useState('overview');
+  const [activeTab, setActiveTab] = useState('users');
   const [theme, setTheme] = useState('dark');
+
+  const [adminData, setAdminData] = useState(null);
+  const [selectedUserId, setSelectedUserId] = useState('');
 
   const [dashboard, setDashboard] = useState(null);
   const [expenses, setExpenses] = useState([]);
   const [incomes, setIncomes] = useState([]);
   const [transfers, setTransfers] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // Modal states
   const [expenseModal, setExpenseModal] = useState(null);
   const [incomeModal, setIncomeModal] = useState(null);
   const [showTransferModal, setShowTransferModal] = useState(false);
@@ -58,15 +66,42 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    setOnUnauthorized(() => {
+      setTokenState(null);
+      setAdminData(null);
+      setDashboard(null);
+    });
+  }, []);
+
   const loadAll = useCallback(async () => {
+    if (!adminToken) return;
     setLoading(true);
     setError('');
     try {
+      const usersRes = await api.listAdminUsers({ year, month });
+      setAdminData(usersRes);
+
+      const userList = usersRes.users || [];
+      let activeWs = selectedUserId;
+      if (!activeWs || !userList.some((u) => u.userId === activeWs)) {
+        activeWs = userList[0]?.userId || '';
+        setSelectedUserId(activeWs);
+      }
+
+      if (!activeWs) {
+        setDashboard(null);
+        setExpenses([]);
+        setIncomes([]);
+        setTransfers([]);
+        return;
+      }
+
       const [dashRes, expRes, incRes, trRes] = await Promise.all([
-        api.getDashboard({ year, month }),
-        api.listExpenses({ limit: 500 }),
-        api.listIncomes({ limit: 200 }),
-        api.listTransfers(),
+        api.getDashboard({ workspaceId: activeWs, year, month }),
+        api.listExpenses({ workspaceId: activeWs, limit: 500 }),
+        api.listIncomes({ workspaceId: activeWs, limit: 200 }),
+        api.listTransfers({ workspaceId: activeWs }),
       ]);
       setDashboard(dashRes);
       setExpenses(expRes.data || []);
@@ -77,11 +112,18 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [year, month]);
+  }, [adminToken, year, month, selectedUserId]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  function handleAdminSignOut() {
+    setAdminToken(null);
+    setTokenState(null);
+    setAdminData(null);
+    setSelectedUserId('');
+  }
 
   function changeMonth(delta) {
     const dt = new Date(Date.UTC(year, month - 1 + delta, 1));
@@ -89,75 +131,103 @@ export default function App() {
     setMonth(dt.getUTCMonth() + 1);
   }
 
-  const currency = dashboard?.settings?.currency_symbol || '₹';
+  if (!adminToken) {
+    return (
+      <AdminLoginPage
+        onAuthenticated={() => {
+          setTokenState(getAdminToken());
+        }}
+      />
+    );
+  }
+
+  const users = adminData?.users || [];
+  const activeUser = users.find((u) => u.userId === selectedUserId) || null;
+  const currency = dashboard?.settings?.currency_symbol || activeUser?.currencySymbol || '₹';
   const accounts = dashboard?.accounts || [];
   const categories = dashboard?.categories || [];
 
+  async function handleSelectUser(userId, goToOverview = false) {
+    setSelectedUserId(userId);
+    if (goToOverview) setActiveTab('overview');
+  }
+
   async function handleSaveExpenses({ isEditing, localId, items }) {
+    if (!selectedUserId) return;
     if (isEditing && localId != null) {
-      await api.updateExpense(localId, items[0]);
+      await api.updateExpense(selectedUserId, localId, items[0]);
     } else if (items.length === 1) {
-      await api.createExpenses(items[0]);
+      await api.createExpenses(selectedUserId, items[0]);
     } else {
-      await api.createExpenses({ items });
+      await api.createExpenses(selectedUserId, { items });
     }
     await loadAll();
   }
 
   async function handleDeleteExpense(localId) {
-    await api.deleteExpense(localId);
+    if (!selectedUserId) return;
+    await api.deleteExpense(selectedUserId, localId);
     await loadAll();
   }
 
   async function handleSaveIncome(data) {
+    if (!selectedUserId) return;
     if (data.localId != null) {
-      await api.updateIncome(data.localId, data);
+      await api.updateIncome(selectedUserId, data.localId, data);
     } else {
-      await api.createIncome(data);
+      await api.createIncome(selectedUserId, data);
     }
     await loadAll();
   }
 
   async function handleDeleteIncome(localId) {
-    await api.deleteIncome(localId);
+    if (!selectedUserId) return;
+    await api.deleteIncome(selectedUserId, localId);
     await loadAll();
   }
 
   async function handleCreateTransfer(data) {
-    await api.createTransfer(data);
+    if (!selectedUserId) return;
+    await api.createTransfer(selectedUserId, data);
     await loadAll();
   }
 
   async function handleDeleteTransfer(localId) {
-    await api.deleteTransfer(localId);
+    if (!selectedUserId) return;
+    await api.deleteTransfer(selectedUserId, localId);
     await loadAll();
   }
 
   async function handleSaveAccount(data) {
+    if (!selectedUserId) return;
     if (data.localId != null) {
-      await api.updateAccount(data.localId, data);
+      await api.updateAccount(selectedUserId, data.localId, data);
     } else {
-      await api.createAccount(data);
+      await api.createAccount(selectedUserId, data);
     }
     await loadAll();
   }
 
   async function handleDeleteAccount(localId) {
-    await api.deleteAccount(localId);
+    if (!selectedUserId) return;
+    await api.deleteAccount(selectedUserId, localId);
     await loadAll();
   }
 
   async function handleSetDefaultAccount(localId) {
-    await api.setDefaultAccount(localId);
+    if (!selectedUserId) return;
+    await api.setDefaultAccount(selectedUserId, localId);
     await loadAll();
   }
 
   async function handleToggleBalanceMode(localId, mode) {
-    await api.setAccountBalanceMode(localId, mode);
+    if (!selectedUserId) return;
+    await api.setAccountBalanceMode(selectedUserId, localId, mode);
     await loadAll();
   }
 
   async function handleSettleCreditCard(creditAcc, { amount, date, time }) {
+    if (!selectedUserId) return;
     const source =
       accounts.find((a) => a.localId !== creditAcc.localId && a.name.toLowerCase().includes('salary')) ||
       accounts.find((a) => a.localId !== creditAcc.localId && !a.isCreditCard);
@@ -165,7 +235,7 @@ export default function App() {
       setError('No asset account available to settle credit card from.');
       return;
     }
-    await api.createTransfer({
+    await api.createTransfer(selectedUserId, {
       amount,
       fromAccountId: source.localId,
       toAccountId: creditAcc.localId,
@@ -177,16 +247,34 @@ export default function App() {
   }
 
   async function handleSaveCategory(data) {
+    if (!selectedUserId) return;
     if (data.localId != null) {
-      await api.updateCategory(data.localId, data);
+      await api.updateCategory(selectedUserId, data.localId, data);
     } else {
-      await api.createCategory(data);
+      await api.createCategory(selectedUserId, data);
     }
     await loadAll();
   }
 
   async function handleDeleteCategory(localId) {
-    await api.deleteCategory(localId);
+    if (!selectedUserId) return;
+    await api.deleteCategory(selectedUserId, localId);
+    await loadAll();
+  }
+
+  async function handleSaveSettingsForUser(settingsPayload) {
+    if (!selectedUserId) return;
+    await api.updateSettings(selectedUserId, settingsPayload);
+  }
+
+  async function handleResetUserCredentials(userId, payload) {
+    await api.resetUserCredentials(userId, payload);
+    await loadAll();
+  }
+
+  async function handleDeleteUser(userId) {
+    await api.deleteUser(userId);
+    if (userId === selectedUserId) setSelectedUserId('');
     await loadAll();
   }
 
@@ -199,7 +287,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Expense Tracker</div>
-            <div className="brand-sub">MongoDB Web Console</div>
+            <div className="brand-sub">Master Admin Console</div>
           </div>
         </div>
 
@@ -220,8 +308,21 @@ export default function App() {
           })}
         </nav>
 
-        <div style={{ marginTop: 'auto', fontSize: 12, color: 'var(--text-muted)', padding: '0 8px' }}>
-          Synced from mobile SQLite outbox via Node API.
+        <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {activeUser && (
+            <div className="card" style={{ padding: 12, background: 'var(--bg-elevated)' }}>
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 700 }}>
+                VIEWING USER
+              </div>
+              <div style={{ fontSize: 13, fontWeight: 700, marginTop: 4 }}>
+                {activeUser.name || activeUser.email}
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{activeUser.email}</div>
+            </div>
+          )}
+          <button type="button" className="btn btn-danger btn-sm" onClick={handleAdminSignOut}>
+            <LogOut size={14} /> Sign Out Admin
+          </button>
         </div>
       </aside>
 
@@ -254,10 +355,21 @@ export default function App() {
                 <ChevronRight size={17} />
               </button>
             </div>
-            {dashboard?.syncState?.lastPushAt && (
-              <span className="pill pill-emerald" style={{ fontSize: 11.5 }}>
-                Last Mobile Sync: {new Date(dashboard.syncState.lastPushAt).toLocaleString()}
-              </span>
+
+            {users.length > 0 && (
+              <select
+                className="select"
+                style={{ width: 'auto', minWidth: 230, padding: '7px 12px', fontSize: 13.5 }}
+                value={selectedUserId}
+                onChange={(e) => handleSelectUser(e.target.value)}
+                aria-label="Select User"
+              >
+                {users.map((u) => (
+                  <option key={u.userId} value={u.userId}>
+                    User: {u.name ? `${u.name} (${u.email})` : u.email}
+                  </option>
+                ))}
+              </select>
             )}
           </div>
 
@@ -273,12 +385,17 @@ export default function App() {
               {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
               {theme === 'dark' ? 'Light' : 'Dark'}
             </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => setExpenseModal({ mode: 'create' })}
-            >
-              <Plus size={14} /> Add Expense
+            {selectedUserId && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => setExpenseModal({ mode: 'create' })}
+              >
+                <Plus size={14} /> Add Expense
+              </button>
+            )}
+            <button type="button" className="btn btn-sm btn-danger" onClick={handleAdminSignOut}>
+              <LogOut size={14} /> Sign Out
             </button>
           </div>
         </header>
@@ -293,7 +410,29 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'overview' && (
+          {activeTab === 'users' && (
+            <UsersOverviewPage
+              adminData={adminData}
+              selectedUserId={selectedUserId}
+              onSelectUser={handleSelectUser}
+              onResetUserCredentials={handleResetUserCredentials}
+              onDeleteUser={handleDeleteUser}
+            />
+          )}
+
+          {activeTab !== 'users' && !selectedUserId && (
+            <div className="card">
+              <h3 className="card-title">No User Selected</h3>
+              <p style={{ color: 'var(--text-muted)', fontSize: 13.5, marginBottom: 12 }}>
+                No registered user exists in MongoDB yet. Open Users & Stats to view registered users once a user creates an account in the mobile app.
+              </p>
+              <button type="button" className="btn btn-primary" onClick={() => setActiveTab('users')}>
+                Go to Users & Stats
+              </button>
+            </div>
+          )}
+
+          {activeTab === 'overview' && selectedUserId && (
             <OverviewPage
               dashboard={dashboard}
               currency={currency}
@@ -304,7 +443,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'expenses' && (
+          {activeTab === 'expenses' && selectedUserId && (
             <ExpensesPage
               expenses={expenses}
               categories={categories}
@@ -316,7 +455,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'accounts' && (
+          {activeTab === 'accounts' && selectedUserId && (
             <AccountsPage
               accounts={accounts}
               incomes={incomes}
@@ -337,7 +476,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'categories' && (
+          {activeTab === 'categories' && selectedUserId && (
             <CategoriesPage
               categories={categories}
               categoryBreakdown={dashboard?.categoryBreakdown || []}
@@ -348,11 +487,11 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'settings' && (
+          {activeTab === 'settings' && selectedUserId && (
             <SettingsPage
               settings={dashboard?.settings}
               syncState={dashboard?.syncState}
-              onSaveSettings={api.updateSettings}
+              onSaveSettings={handleSaveSettingsForUser}
               onRefresh={loadAll}
             />
           )}

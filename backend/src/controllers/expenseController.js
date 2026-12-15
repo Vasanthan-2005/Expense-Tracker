@@ -5,7 +5,7 @@ import { normalizeExpensePayload } from '../services/syncService.js';
 import { allocateNextLocalId } from '../utils/defaults.js';
 
 export const listExpenses = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const filter = { workspaceId };
 
   if (req.query.categoryId) {
@@ -35,7 +35,7 @@ export const listExpenses = asyncHandler(async (req, res) => {
 });
 
 export const createExpenses = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
   const rawItems = Array.isArray(req.body?.items) ? req.body.items : [req.body];
 
   if (rawItems.length === 0) {
@@ -64,7 +64,7 @@ export const createExpenses = asyncHandler(async (req, res) => {
 });
 
 export const updateExpense = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const existing = await Expense.findOne({ workspaceId, localId }).lean();
   if (!existing) {
@@ -91,7 +91,7 @@ export const updateExpense = asyncHandler(async (req, res) => {
 });
 
 export const deleteExpense = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const result = await Expense.deleteOne({ workspaceId, localId });
   if (result.deletedCount === 0) {

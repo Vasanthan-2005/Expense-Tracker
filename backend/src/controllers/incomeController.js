@@ -5,7 +5,7 @@ import { normalizeIncomePayload } from '../services/syncService.js';
 import { allocateNextLocalId } from '../utils/defaults.js';
 
 export const listIncomes = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const filter = { workspaceId };
 
   if (req.query.accountId) filter.accountId = Number(req.query.accountId);
@@ -29,7 +29,7 @@ export const listIncomes = asyncHandler(async (req, res) => {
 });
 
 export const createIncome = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
   const nextId = await allocateNextLocalId(Income, workspaceId);
   const normalized = normalizeIncomePayload(req.body, nextId);
 
@@ -43,7 +43,7 @@ export const createIncome = asyncHandler(async (req, res) => {
 });
 
 export const updateIncome = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const existing = await Income.findOne({ workspaceId, localId }).lean();
   if (!existing) {
@@ -65,7 +65,7 @@ export const updateIncome = asyncHandler(async (req, res) => {
 });
 
 export const deleteIncome = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const result = await Income.deleteOne({ workspaceId, localId });
   if (result.deletedCount === 0) {

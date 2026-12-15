@@ -5,7 +5,7 @@ import { normalizeTransferPayload } from '../services/syncService.js';
 import { allocateNextLocalId } from '../utils/defaults.js';
 
 export const listTransfers = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const filter = { workspaceId };
   if (req.query.accountId) {
     const id = Number(req.query.accountId);
@@ -25,7 +25,7 @@ export const listTransfers = asyncHandler(async (req, res) => {
 });
 
 export const createTransfer = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
   const fromId = Number(req.body?.fromAccountId ?? req.body?.from_account_id);
   const toId = Number(req.body?.toAccountId ?? req.body?.to_account_id);
   if (fromId === toId) {
@@ -44,7 +44,7 @@ export const createTransfer = asyncHandler(async (req, res) => {
 });
 
 export const updateTransfer = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const existing = await Transfer.findOne({ workspaceId, localId }).lean();
   if (!existing) {
@@ -69,7 +69,7 @@ export const updateTransfer = asyncHandler(async (req, res) => {
 });
 
 export const deleteTransfer = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const localId = Number(req.params.localId);
   const result = await Transfer.deleteOne({ workspaceId, localId });
   if (result.deletedCount === 0) {

@@ -8,6 +8,7 @@ class SettingsProvider with ChangeNotifier {
   bool _isDisposed = false;
   AppSettings _settings = const AppSettings();
   bool _isLoading = false;
+  bool _hasLoadedOnce = false;
 
   @override
   void dispose() {
@@ -50,10 +51,16 @@ class SettingsProvider with ChangeNotifier {
   bool get isMonthlyExpenseAmountSet => _settings.isMonthlyExpenseAmountSet;
   double get monthlyExpenseAmountDouble => _settings.monthlyExpenseAmountDouble;
 
-  // Cloud sync getters
+  // Cloud sync & Auth getters
   String get backendUrl => _settings.backendUrl;
   bool get isCloudSyncEnabled => _settings.isCloudSyncEnabled;
   String? get lastSyncAt => _settings.lastSyncAt;
+  bool get hasLoadedOnce => _hasLoadedOnce;
+  bool get isAuthenticated => _settings.isAuthenticated;
+  String? get authUserId => _settings.authUserId;
+  String? get authEmail => _settings.authEmail;
+  String? get authUserName => _settings.authUserName;
+  String? get authToken => _settings.authToken;
 
   SettingsProvider() {
     loadSettings();
@@ -81,6 +88,7 @@ class SettingsProvider with ChangeNotifier {
       debugPrint('Error loading settings: $e');
     } finally {
       _isLoading = false;
+      _hasLoadedOnce = true;
       notifyListeners();
     }
   }
@@ -233,6 +241,39 @@ class SettingsProvider with ChangeNotifier {
     _settings = _settings.copyWith(isCloudSyncEnabled: enabled);
     notifyListeners();
     await DatabaseHelper.instance.setLocalMetaSetting('cloud_sync_enabled', enabled ? 'true' : 'false');
+  }
+
+  Future<void> setUserSession({
+    required String userId,
+    required String email,
+    String name = '',
+    String? token,
+  }) async {
+    _settings = _settings.copyWith(
+      authUserId: userId,
+      authEmail: email,
+      authUserName: name,
+      authToken: token,
+    );
+    _hasLoadedOnce = true;
+    notifyListeners();
+    final db = DatabaseHelper.instance;
+    await db.setLocalMetaSetting('auth_user_id', userId);
+    await db.setLocalMetaSetting('auth_email', email);
+    await db.setLocalMetaSetting('auth_user_name', name);
+    await db.setLocalMetaSetting('auth_token', token ?? '');
+  }
+
+  Future<void> clearUserSession() async {
+    _settings = _settings.copyWith(clearAuth: true);
+    notifyListeners();
+    final db = DatabaseHelper.instance;
+    await db.setLocalMetaSetting('auth_user_id', '');
+    await db.setLocalMetaSetting('auth_email', '');
+    await db.setLocalMetaSetting('auth_user_name', '');
+    await db.setLocalMetaSetting('auth_token', '');
+    await db.setLocalMetaSetting('auth_pending_sync', '');
+    await db.setLocalMetaSetting('auth_pending_secret', '');
   }
 
   Future<void> reloadSettings() async {

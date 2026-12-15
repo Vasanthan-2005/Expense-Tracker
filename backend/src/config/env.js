@@ -16,4 +16,7 @@ export const env = {
     .map((s) => s.trim())
     .filter(Boolean),
   defaultWorkspaceId: process.env.DEFAULT_WORKSPACE_ID || 'default',
+  masterAdminId: process.env.MASTER_ADMIN_ID || 'admin@expensetracker.com',
+  masterAdminPass: process.env.MASTER_ADMIN_PASS || 'Master@1234',
+  authSecret: process.env.AUTH_SECRET || 'expense_tracker_auth_secret_key_2026',
 };

@@ -29,10 +29,14 @@ class AppSettings {
   final int? monthlyExpenseAmountPaise;
   final bool isMonthlyExpenseEnabled;
 
-  // Offline-first background cloud sync
+  // Offline-first background cloud sync & user auth
   final String backendUrl;
   final bool isCloudSyncEnabled;
   final String? lastSyncAt;
+  final String? authUserId;
+  final String? authEmail;
+  final String? authUserName;
+  final String? authToken;
 
   const AppSettings({
     this.themeOption = AppThemeOption.dark,
@@ -53,7 +57,15 @@ class AppSettings {
     this.backendUrl = defaultBackendUrl,
     this.isCloudSyncEnabled = true,
     this.lastSyncAt,
+    this.authUserId,
+    this.authEmail,
+    this.authUserName,
+    this.authToken,
   });
+
+  bool get isAuthenticated =>
+      (authUserId != null && authUserId!.isNotEmpty) ||
+      (authEmail != null && authEmail!.isNotEmpty);
 
   double get overallMonthlyBudgetDouble => (overallMonthlyBudgetPaise ?? 0) / 100.0;
   bool get isOverallBudgetSet => overallMonthlyBudgetPaise != null && overallMonthlyBudgetPaise! > 0;
@@ -86,6 +98,11 @@ class AppSettings {
     String? backendUrl,
     bool? isCloudSyncEnabled,
     String? lastSyncAt,
+    String? authUserId,
+    String? authEmail,
+    String? authUserName,
+    String? authToken,
+    bool clearAuth = false,
   }) {
     return AppSettings(
       themeOption: themeOption ?? this.themeOption,
@@ -112,6 +129,10 @@ class AppSettings {
       backendUrl: backendUrl ?? this.backendUrl,
       isCloudSyncEnabled: isCloudSyncEnabled ?? this.isCloudSyncEnabled,
       lastSyncAt: lastSyncAt ?? this.lastSyncAt,
+      authUserId: clearAuth ? null : (authUserId ?? this.authUserId),
+      authEmail: clearAuth ? null : (authEmail ?? this.authEmail),
+      authUserName: clearAuth ? null : (authUserName ?? this.authUserName),
+      authToken: clearAuth ? null : (authToken ?? this.authToken),
     );
   }
 
@@ -191,6 +212,10 @@ class AppSettings {
         : rawBackendUrl.trim();
     final cloudSyncEnabled = map['cloud_sync_enabled'] != 'false';
     final lastSync = map['cloud_last_sync_at'];
+    final authUserId = map['auth_user_id'];
+    final authEmail = map['auth_email'];
+    final authUserName = map['auth_user_name'];
+    final authToken = map['auth_token'];
 
     return AppSettings(
       themeOption: option,
@@ -211,6 +236,10 @@ class AppSettings {
       backendUrl: backendUrl,
       isCloudSyncEnabled: cloudSyncEnabled,
       lastSyncAt: (lastSync != null && lastSync.isNotEmpty) ? lastSync : null,
+      authUserId: (authUserId != null && authUserId.isNotEmpty) ? authUserId : null,
+      authEmail: (authEmail != null && authEmail.isNotEmpty) ? authEmail : null,
+      authUserName: (authUserName != null && authUserName.isNotEmpty) ? authUserName : null,
+      authToken: (authToken != null && authToken.isNotEmpty) ? authToken : null,
     );
   }
 }

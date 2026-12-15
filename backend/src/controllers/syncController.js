@@ -10,11 +10,17 @@ import { Setting } from '../models/Setting.js';
 import { SyncState } from '../models/SyncState.js';
 
 export const syncBatch = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
   const items = Array.isArray(req.body?.items) ? req.body.items : [];
 
   if (items.length === 0) {
-    return res.json({ ok: true, processedQueueIds: [], failed: [], syncedAt: new Date().toISOString() });
+    return res.json({
+      ok: true,
+      workspaceId,
+      processedQueueIds: [],
+      failed: [],
+      syncedAt: new Date().toISOString(),
+    });
   }
 
   const result = await processSyncBatch(workspaceId, items);
@@ -28,7 +34,7 @@ export const syncBatch = asyncHandler(async (req, res) => {
 });
 
 export const syncSnapshot = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
   const result = await processSnapshotSync(workspaceId, req.body || {});
   res.json({
     ok: true,
@@ -39,7 +45,7 @@ export const syncSnapshot = asyncHandler(async (req, res) => {
 });
 
 export const getSyncStatus = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
   const [syncState, expenses, incomes, transfers, accounts, categories, settings] =
     await Promise.all([
       SyncState.findOne({ workspaceId }).lean(),

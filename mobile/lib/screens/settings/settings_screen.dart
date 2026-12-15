@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../providers/expense_provider.dart';
 import '../../providers/category_provider.dart';
+import '../../services/auth_service.dart';
 import '../../services/export_import_service.dart';
 import '../../services/native_bubble_service.dart';
 import '../../services/sync_service.dart';
@@ -1004,6 +1005,124 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
   }
 
+  Future<void> _showMasterResetInSettingsDialog(BuildContext context) async {
+    final settingsProvider = context.read<SettingsProvider>();
+    final masterIdCtrl = TextEditingController();
+    final masterPassCtrl = TextEditingController();
+    final currentEmailCtrl = TextEditingController(text: settingsProvider.authEmail ?? '');
+    final newEmailCtrl = TextEditingController();
+    final newPassCtrl = TextEditingController();
+    String? dialogError;
+    bool busy = false;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Row(
+            children: [
+              Icon(Icons.lock_reset_rounded, color: Color(0xFF6366F1)),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text('Reset Email / Password', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (dialogError != null) ...[
+                  Text(dialogError!, style: const TextStyle(color: Colors.red, fontSize: 12.5)),
+                  const SizedBox(height: 10),
+                ],
+                TextField(
+                  controller: masterIdCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'Master ID',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: masterPassCtrl,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: 'Master Password',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: currentEmailCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'Current Email',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: newEmailCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'New Email (Optional)',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: newPassCtrl,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: 'New Password',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: busy ? null : () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setDialogState(() {
+                        busy = true;
+                        dialogError = null;
+                      });
+                      final res = await AuthService.instance.resetWithMaster(
+                        settingsProvider: settingsProvider,
+                        masterId: masterIdCtrl.text,
+                        masterPassword: masterPassCtrl.text,
+                        currentEmail: currentEmailCtrl.text,
+                        newEmail: newEmailCtrl.text,
+                        newPassword: newPassCtrl.text,
+                      );
+                      if (!ctx.mounted) return;
+                      if (res.success) {
+                        Navigator.pop(ctx);
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(res.message ?? 'Credentials updated.')),
+                          );
+                        }
+                      } else {
+                        setDialogState(() {
+                          busy = false;
+                          dialogError = res.message;
+                        });
+                      }
+                    },
+              child: Text(busy ? 'Updating...' : 'Update'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -1652,7 +1771,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             const SizedBox(height: 18),
 
             // 6B. OFFLINE-FIRST CLOUD SYNC
-            const _SectionHeader(title: 'Cloud Sync', icon: Icons.cloud_done_outlined),
+            const _SectionHeader(title: 'Account & Cloud Sync', icon: Icons.cloud_done_outlined),
             ListenableBuilder(
               listenable: SyncService.instance,
               builder: (context, _) {
@@ -1668,6 +1787,24 @@ class _SettingsScreenState extends State<SettingsScreen>
 
                 return _ModernCard(
                   children: [
+                    _ModernTile(
+                      icon: Icons.person_outline_rounded,
+                      iconColor: const Color(0xFF6366F1),
+                      title: settingsProvider.authEmail ?? 'Not signed in',
+                      subtitle: settingsProvider.authUserName?.isNotEmpty == true
+                          ? settingsProvider.authUserName!
+                          : 'Synced account profile',
+                    ),
+                    const Divider(height: 1),
+                    _ModernTile(
+                      icon: Icons.key_rounded,
+                      iconColor: const Color(0xFFF59E0B),
+                      title: 'Reset ID / Password',
+                      subtitle: 'Verify with Master ID & Password',
+                      trailing: const Icon(Icons.chevron_right, size: 18, color: Colors.grey),
+                      onTap: () => _showMasterResetInSettingsDialog(context),
+                    ),
+                    const Divider(height: 1),
                     _ModernTile(
                       icon: Icons.cloud_sync_rounded,
                       iconColor: const Color(0xFF6366F1),
@@ -1718,6 +1855,17 @@ class _SettingsScreenState extends State<SettingsScreen>
                                 ),
                               );
                             },
+                    ),
+                    const Divider(height: 1),
+                    _ModernTile(
+                      icon: Icons.logout_rounded,
+                      iconColor: theme.colorScheme.error,
+                      title: 'Sign Out',
+                      subtitle: 'Lock app and require login again',
+                      isDestructive: true,
+                      onTap: () async {
+                        await context.read<SettingsProvider>().clearUserSession();
+                      },
                     ),
                   ],
                 );

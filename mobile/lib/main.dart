@@ -7,6 +7,7 @@ import 'providers/category_provider.dart';
 import 'providers/expense_provider.dart';
 import 'providers/reports_provider.dart';
 import 'providers/settings_provider.dart';
+import 'screens/auth/auth_screen.dart';
 import 'screens/main_navigation_screen.dart';
 
 void main() async {
@@ -34,6 +35,17 @@ class ExpenseTrackerApp extends StatelessWidget {
   Widget build(BuildContext context) {
     final settingsProvider = context.watch<SettingsProvider>();
 
+    Widget home;
+    if (!settingsProvider.hasLoadedOnce) {
+      home = const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    } else if (!settingsProvider.isAuthenticated) {
+      home = const AuthScreen();
+    } else {
+      home = const MainNavigationScreen();
+    }
+
     return MaterialApp(
       title: 'Expense Tracker',
       debugShowCheckedModeBanner: false,
@@ -41,7 +53,7 @@ class ExpenseTrackerApp extends StatelessWidget {
       scrollBehavior: const MaterialScrollBehavior().copyWith(
         physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
       ),
-      home: const MainNavigationScreen(),
+      home: home,
     );
   }
 }
