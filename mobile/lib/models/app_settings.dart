@@ -8,7 +8,7 @@ enum AppThemeOption {
 class AppSettings {
   static const String defaultBackendUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'http://10.0.2.2:5000',
+    defaultValue: 'https://expense-tracker-n7nj.onrender.com',
   );
 
   final AppThemeOption themeOption;

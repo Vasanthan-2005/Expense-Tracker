@@ -972,7 +972,7 @@ class _SettingsScreenState extends State<SettingsScreen>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Expenses save offline immediately and sync slowly in the background when the backend is reachable (e.g. http://10.0.2.2:5000 for emulator or http://192.168.1.x:5000 on Wi-Fi).',
+              'Expenses save offline immediately and sync slowly in the background when the backend is reachable (default: https://expense-tracker-n7nj.onrender.com).',
               style: TextStyle(fontSize: 12.5, height: 1.4),
             ),
             const SizedBox(height: 14),

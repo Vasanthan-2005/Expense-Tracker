@@ -454,12 +454,12 @@ class AuthService {
     }
 
     final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 8);
+    client.connectionTimeout = const Duration(seconds: 20);
     try {
       final req = await client.postUrl(uri);
       req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
       req.add(utf8.encode(encoded));
-      final res = await req.close().timeout(const Duration(seconds: 10));
+      final res = await req.close().timeout(const Duration(seconds: 45));
       final body = await res.transform(utf8.decoder).join();
       return (statusCode: res.statusCode, body: body);
     } finally {
