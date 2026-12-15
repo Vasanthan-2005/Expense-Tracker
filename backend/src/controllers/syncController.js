@@ -8,6 +8,25 @@ import { Income } from '../models/Income.js';
 import { Transfer } from '../models/Transfer.js';
 import { Setting } from '../models/Setting.js';
 import { SyncState } from '../models/SyncState.js';
+import { User } from '../models/User.js';
+
+async function ensureUserRecordForSync(req, workspaceId) {
+  if (req.auth?.role !== 'user' || !req.auth?.userId || !req.auth?.email) return;
+  await User.findOneAndUpdate(
+    { userId: workspaceId },
+    {
+      $setOnInsert: {
+        userId: workspaceId,
+        email: String(req.auth.email).toLowerCase(),
+        name: '',
+        passwordHash: 'migrated_reset_required',
+        hasMigratedLocalData: true,
+        lastLoginAt: new Date(),
+      },
+    },
+    { upsert: true }
+  );
+}
 
 export const syncBatch = asyncHandler(async (req, res) => {
   const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
@@ -23,6 +42,7 @@ export const syncBatch = asyncHandler(async (req, res) => {
     });
   }
 
+  await ensureUserRecordForSync(req, workspaceId);
   const result = await processSyncBatch(workspaceId, items);
   res.json({
     ok: result.failed.length === 0,
@@ -35,6 +55,7 @@ export const syncBatch = asyncHandler(async (req, res) => {
 
 export const syncSnapshot = asyncHandler(async (req, res) => {
   const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
+  await ensureUserRecordForSync(req, workspaceId);
   const result = await processSnapshotSync(workspaceId, req.body || {});
   res.json({
     ok: true,

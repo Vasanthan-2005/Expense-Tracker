@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:expense_tracker/core/database/database_helper.dart';
+import 'package:expense_tracker/models/app_settings.dart';
 import 'package:expense_tracker/models/expense.dart';
 import 'package:expense_tracker/providers/settings_provider.dart';
 import 'package:expense_tracker/screens/auth/auth_screen.dart';
@@ -273,6 +274,27 @@ void main() {
         expect(find.widgetWithText(TextField, 'Master ID'), findsOneWidget);
         expect(find.widgetWithText(TextField, 'Master Password'), findsOneWidget);
       });
+    });
+
+    test('5. Default backend URL points to live Render backend and migrates legacy 10.0.2.2 URL', () async {
+      expect(
+        AppSettings.defaultBackendUrl,
+        equals('https://expense-tracker-n7nj.onrender.com'),
+      );
+
+      // Simulate an older app version that persisted 10.0.2.2:5000 before v9 migration
+      await dbHelper.setLocalMetaSetting('backend_api_url', 'http://10.0.2.2:5000');
+      await dbHelper.setLocalMetaSetting('backend_url_migrated_v9', 'false');
+      await dbHelper.setLocalMetaSetting('cloud_initial_sync_done', 'true');
+
+      // Re-run backend URL migration check (runs automatically on DB v9 upgrade / open)
+      await dbHelper.runBackendUrlMigrationCheck();
+      final migratedSettings = await dbHelper.getSettings();
+      expect(
+        migratedSettings.backendUrl,
+        equals('https://expense-tracker-n7nj.onrender.com'),
+      );
+      expect(await dbHelper.getSettingValue('cloud_initial_sync_done'), equals('false'));
     });
   });
 }

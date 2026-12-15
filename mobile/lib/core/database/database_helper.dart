@@ -25,6 +25,7 @@ class DatabaseHelper {
     'cloud_initial_sync_done',
     'cloud_last_sync_at',
     'backend_api_url',
+    'backend_url_migrated_v9',
     'cloud_sync_enabled',
     'auth_user_id',
     'auth_email',
@@ -73,11 +74,12 @@ class DatabaseHelper {
 
     return await openDatabase(
       dbPath,
-      version: 8,
+      version: 9,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       onOpen: (db) async {
         await _ensureSalaryCategoryAssigned(db);
+        await _ensureProductionBackendUrl(db);
       },
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
@@ -411,6 +413,64 @@ class DatabaseHelper {
         await db.execute('CREATE INDEX IF NOT EXISTS idx_sync_queue_status ON sync_queue(status, created_at)');
       } catch (_) {}
     }
+
+    if (oldVersion < 9) {
+      await _ensureProductionBackendUrl(db);
+    }
+  }
+
+  @visibleForTesting
+  Future<void> runBackendUrlMigrationCheck() async {
+    final db = await database;
+    await _ensureProductionBackendUrl(db);
+  }
+
+  Future<void> _ensureProductionBackendUrl(Database db) async {
+    try {
+      final migratedRows = await db.query(
+        'settings',
+        columns: ['value'],
+        where: 'key = ?',
+        whereArgs: ['backend_url_migrated_v9'],
+        limit: 1,
+      );
+      if (migratedRows.isNotEmpty && migratedRows.first['value'] == 'true') {
+        return;
+      }
+
+      final urlRows = await db.query(
+        'settings',
+        columns: ['value'],
+        where: 'key = ?',
+        whereArgs: ['backend_api_url'],
+        limit: 1,
+      );
+      final currentUrl = urlRows.isNotEmpty ? (urlRows.first['value'] as String?) ?? '' : '';
+      final normalized = currentUrl.trim().toLowerCase();
+      final isLegacyLocal = normalized.isEmpty ||
+          normalized.contains('10.0.2.2') ||
+          normalized.contains('localhost:5000') ||
+          normalized.contains('127.0.0.1:5000');
+
+      if (isLegacyLocal) {
+        await db.insert(
+          'settings',
+          {'key': 'backend_api_url', 'value': AppSettings.defaultBackendUrl},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        await db.insert(
+          'settings',
+          {'key': 'cloud_initial_sync_done', 'value': 'false'},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+
+      await db.insert(
+        'settings',
+        {'key': 'backend_url_migrated_v9', 'value': 'true'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (_) {}
   }
 
   Future<void> _enqueueSync(
