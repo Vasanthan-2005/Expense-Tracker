@@ -1,0 +1,18 @@
+{
+  "name": "expense-tracker-backend",
+  "version": "1.0.0",
+  "description": "Node.js + Express + MongoDB backend for offline-first Expense Tracker mobile sync and web dashboard",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch-path=src --watch-path=.env src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "mongoose": "^8.10.1"
+  }
+}
