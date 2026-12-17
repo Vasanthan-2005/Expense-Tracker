@@ -98,7 +98,7 @@ class _CategoriesScreenState extends State<CategoriesScreen> with SingleTickerPr
               if (text.isEmpty) {
                 await settingsProvider.setOverallMonthlyBudget(null);
               } else {
-                final doubleVal = double.tryParse(text);
+                final doubleVal = parseMoneyInput(text);
                 if (doubleVal != null && doubleVal > 0) {
                   final paise = (doubleVal * 100).round();
                   await settingsProvider.setOverallMonthlyBudget(paise);
@@ -190,7 +190,7 @@ class _CategoriesScreenState extends State<CategoriesScreen> with SingleTickerPr
                   await categoryProvider.updateCategoryBudget(category.id!, null);
                 }
               } else {
-                final doubleVal = double.tryParse(text);
+                final doubleVal = parseMoneyInput(text);
                 if (doubleVal != null && doubleVal >= 0 && category.id != null) {
                   final paise = (doubleVal * 100).round();
                   await categoryProvider.updateCategoryBudget(category.id!, paise);

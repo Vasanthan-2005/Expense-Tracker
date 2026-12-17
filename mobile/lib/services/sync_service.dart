@@ -65,7 +65,15 @@ class SyncService with ChangeNotifier {
   bool _isSyncing = false;
   int _consecutiveFailures = 0;
   DateTime? _nextRetryAt;
+  // Token the server rejected with 401; sync pauses until the user signs in again.
+  String? _rejectedAuthToken;
   SyncStatusInfo _status = const SyncStatusInfo();
+
+  static const String sessionExpiredMessage =
+      'Your session has expired. Sign out and sign in again to resume cloud sync.';
+
+  /// True when the server rejected the stored session (expired, reset or deleted account).
+  bool get sessionExpired => _rejectedAuthToken != null;
 
   SyncStatusInfo get status => _status;
   int get pendingCount => _status.pendingCount;
@@ -112,6 +120,7 @@ class SyncService with ChangeNotifier {
     _isSyncing = false;
     _consecutiveFailures = 0;
     _nextRetryAt = null;
+    _rejectedAuthToken = null;
     _status = const SyncStatusInfo();
     DatabaseHelper.instance.onSyncQueueChanged = null;
   }
@@ -189,6 +198,12 @@ class SyncService with ChangeNotifier {
       if (authToken == null || authToken.isEmpty || workspaceId == null || workspaceId.isEmpty) {
         return false;
       }
+      if (authToken == _rejectedAuthToken) {
+        // Retrying with a revoked token can never succeed; wait for a fresh sign-in.
+        allSucceeded = false;
+        return false;
+      }
+      _rejectedAuthToken = null;
 
       // Ensure existing offline records prior to sync support are uploaded once
       final initialDone = await db.getSettingValue('cloud_initial_sync_done');
@@ -223,12 +238,22 @@ class SyncService with ChangeNotifier {
           };
         }).toList();
 
+        final sentVersions = <int, int>{
+          for (final row in batch)
+            if (row['id'] is int && row['updated_at'] is int) row['id'] as int: row['updated_at'] as int,
+        };
+
         final res = await _postJson(
           Uri.parse('$baseUrl/api/sync/batch'),
           {'workspaceId': workspaceId, 'items': payloadItems},
           authToken: authToken,
         );
 
+        if (res.statusCode == 401) {
+          allSucceeded = false;
+          _markSessionExpired(authToken);
+          break;
+        }
         if (res.statusCode < 200 || res.statusCode >= 300) {
           allSucceeded = false;
           await _handleSyncFailure('Server returned HTTP ${res.statusCode}', batch);
@@ -239,7 +264,7 @@ class SyncService with ChangeNotifier {
         final processedRaw = decoded['processedQueueIds'] as List<dynamic>? ?? const [];
         final processedIds = processedRaw.map((e) => (e as num).toInt()).toList();
         if (processedIds.isNotEmpty) {
-          await db.markSyncItemsProcessed(processedIds);
+          await db.markSyncItemsProcessed(processedIds, sentVersions: sentVersions);
         }
 
         final failedList = decoded['failed'] as List<dynamic>? ?? const [];
@@ -307,6 +332,10 @@ class SyncService with ChangeNotifier {
       },
       authToken: authToken,
     );
+    if (metaRes.statusCode == 401) {
+      _markSessionExpired(authToken);
+      return false;
+    }
     if (metaRes.statusCode < 200 || metaRes.statusCode >= 300) {
       await _handleSyncFailure('Initial metadata sync HTTP ${metaRes.statusCode}', const []);
       return false;
@@ -322,6 +351,10 @@ class SyncService with ChangeNotifier {
           {'workspaceId': workspaceId, key: chunk},
           authToken: authToken,
         );
+        if (res.statusCode == 401) {
+          _markSessionExpired(authToken);
+          return false;
+        }
         if (res.statusCode < 200 || res.statusCode >= 300) {
           await _handleSyncFailure('Initial $key sync HTTP ${res.statusCode}', const []);
           return false;
@@ -342,6 +375,11 @@ class SyncService with ChangeNotifier {
     _nextRetryAt = null;
     _status = _status.copyWith(lastSyncAt: now, clearError: true);
     return true;
+  }
+
+  void _markSessionExpired(String authToken) {
+    _rejectedAuthToken = authToken;
+    _status = _status.copyWith(lastError: sessionExpiredMessage);
   }
 
   Future<void> _handleSyncFailure(String message, List<Map<String, dynamic>> batch) async {

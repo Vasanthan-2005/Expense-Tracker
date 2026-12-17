@@ -34,6 +34,8 @@ class DatabaseHelper {
     'auth_local_pass_hash',
     'auth_pending_sync',
     'auth_pending_secret',
+    'auth_owner_user_id',
+    _accountsBackfillKey,
   };
 
   DatabaseHelper._internal();
@@ -49,7 +51,13 @@ class DatabaseHelper {
   Future<Database> get database async {
     if (_database != null && _database!.isOpen) return _database!;
     _dbInitFuture ??= _initDatabase();
-    _database = await _dbInitFuture;
+    try {
+      _database = await _dbInitFuture;
+    } catch (_) {
+      // Don't cache a failed open forever; let the next call retry.
+      _dbInitFuture = null;
+      rethrow;
+    }
     return _database!;
   }
 
@@ -253,7 +261,12 @@ class DatabaseHelper {
       if (existingAccounts.isEmpty) {
         final batch = db.batch();
         for (final acc in Account.defaultAccounts) {
-          batch.insert('accounts', acc.toMap());
+          // Only the columns that exist at schema v2; later migrations add
+          // balance_mode / is_credit_card with their defaults.
+          final row = acc.toMap()
+            ..remove('balance_mode')
+            ..remove('is_credit_card');
+          batch.insert('accounts', row);
         }
         await batch.commit(noResult: true);
       }
@@ -480,16 +493,44 @@ class DatabaseHelper {
     required String operation,
     Map<String, dynamic>? payload,
   }) async {
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final payloadJson = payload != null ? jsonEncode(payload) : null;
+    var nowMs = DateTime.now().millisecondsSinceEpoch;
 
     final existing = await executor.query(
       'sync_queue',
-      columns: ['id'],
+      columns: ['id', 'operation', 'updated_at'],
       where: 'entity_type = ? AND entity_key = ?',
       whereArgs: [entityType, entityKey],
       limit: 1,
     );
+
+    if (existing.isNotEmpty) {
+      final existingOp = existing.first['operation'] as String?;
+      // Partial operations (set_default, balance_mode, budget) only update an existing
+      // server record. If one would replace a pending create or a different partial
+      // change, that earlier change would be lost, so send the full current row instead.
+      final table = const {'account': 'accounts', 'category': 'categories'}[entityType];
+      final localId = int.tryParse(entityKey);
+      if (table != null &&
+          localId != null &&
+          existingOp != null &&
+          existingOp != operation &&
+          existingOp != 'delete' &&
+          operation != 'delete' &&
+          operation != 'upsert') {
+        final rows = await executor.query(table, where: 'id = ?', whereArgs: [localId], limit: 1);
+        if (rows.isNotEmpty) {
+          operation = 'upsert';
+          payload = Map<String, dynamic>.from(rows.first);
+        }
+      }
+
+      // updated_at doubles as a version: it must strictly increase so an in-flight
+      // batch can tell that this row changed after it was read (see markSyncItemsProcessed).
+      final previousUpdatedAt = (existing.first['updated_at'] as int?) ?? 0;
+      if (nowMs <= previousUpdatedAt) nowMs = previousUpdatedAt + 1;
+    }
+
+    final payloadJson = payload != null ? jsonEncode(payload) : null;
 
     if (existing.isNotEmpty) {
       await executor.update(
@@ -533,10 +574,16 @@ class DatabaseHelper {
           final name = (row['name'] as String).toLowerCase();
           final id = row['id'] as int;
           if (name == 'salary') salaryId = id;
+          // Parameterised: category names may contain quotes or LIKE wildcards.
+          final escaped = name
+              .replaceAll('\\', '\\\\')
+              .replaceAll('%', '\\%')
+              .replaceAll('_', '\\_');
           await db.update(
             'incomes',
             {'category_id': id},
-            where: "category_id IS NULL AND LOWER(source_or_note) LIKE '%$name%'",
+            where: "category_id IS NULL AND LOWER(source_or_note) LIKE ? ESCAPE '\\'",
+            whereArgs: ['%$escaped%'],
           );
         }
         salaryId ??= incomeCats.first['id'] as int;
@@ -551,6 +598,8 @@ class DatabaseHelper {
 
   // --- ACCOUNTS CRUD & BALANCE CALCULATIONS ---
 
+  static const String _accountsBackfillKey = 'default_accounts_backfilled_v1';
+
   Future<List<Account>> getAccounts() async {
     final db = await database;
     var maps = await db.query('accounts', orderBy: 'is_default DESC, id ASC');
@@ -559,43 +608,76 @@ class DatabaseHelper {
       for (final acc in Account.defaultAccounts) {
         batch.insert('accounts', acc.toMap());
       }
+      batch.insert(
+        'settings',
+        {'key': _accountsBackfillKey, 'value': 'true'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
       await batch.commit(noResult: true);
-      maps = await db.query('accounts', orderBy: 'is_default DESC, id ASC');
-    } else {
-      final hasCash = maps.any((m) => (m['name'] as String).toLowerCase().contains('cash'));
-      if (!hasCash) {
-        final now = DateTime.now();
-        final cashAcc = Account(
-          name: 'Cash',
-          openingBalanceMinorUnits: 0,
-          iconCodePoint: Icons.payments.codePoint,
-          colorValue: 0xFF10B981,
-          isDefault: false,
-          createdAt: now,
-          updatedAt: now,
-        );
-        await db.insert('accounts', cashAcc.toMap());
-        maps = await db.query('accounts', orderBy: 'is_default DESC, id ASC');
-      }
+      return (await db.query('accounts', orderBy: 'is_default DESC, id ASC'))
+          .map((m) => Account.fromMap(m))
+          .toList();
+    }
 
-      final hasCreditCard = maps.any((m) {
-        final name = (m['name'] as String).toLowerCase();
-        final isCc = (m['is_credit_card'] as int?) == 1;
-        return isCc || name.contains('credit card');
-      });
-      if (!hasCreditCard) {
+    // One-time backfill for installs created before Cash / Credit Card existed.
+    // Runs once only, so accounts the user later deletes or renames stay that way.
+    final backfilled = await db.query(
+      'settings',
+      where: 'key = ?',
+      whereArgs: [_accountsBackfillKey],
+      limit: 1,
+    );
+    if (backfilled.isEmpty) {
+      var inserted = false;
+      await db.transaction((txn) async {
+        final current = await txn.query('accounts');
         final now = DateTime.now();
-        final ccAcc = Account(
-          name: 'Credit Card',
-          openingBalanceMinorUnits: 0,
-          iconCodePoint: Icons.credit_card.codePoint,
-          colorValue: 0xFFF59E0B, // Amber gold
-          isDefault: false,
-          isCreditCard: true,
-          createdAt: now,
-          updatedAt: now,
+        final toAdd = <Account>[];
+        if (!current.any((m) => (m['name'] as String).toLowerCase().contains('cash'))) {
+          toAdd.add(Account(
+            name: 'Cash',
+            openingBalanceMinorUnits: 0,
+            iconCodePoint: Icons.payments.codePoint,
+            colorValue: 0xFF10B981,
+            isDefault: false,
+            createdAt: now,
+            updatedAt: now,
+          ));
+        }
+        final hasCreditCard = current.any((m) =>
+            (m['is_credit_card'] as int?) == 1 ||
+            (m['name'] as String).toLowerCase().contains('credit card'));
+        if (!hasCreditCard) {
+          toAdd.add(Account(
+            name: 'Credit Card',
+            openingBalanceMinorUnits: 0,
+            iconCodePoint: Icons.credit_card.codePoint,
+            colorValue: 0xFFF59E0B, // Amber gold
+            isDefault: false,
+            isCreditCard: true,
+            createdAt: now,
+            updatedAt: now,
+          ));
+        }
+        for (final acc in toAdd) {
+          final id = await txn.insert('accounts', acc.toMap());
+          await _enqueueSync(
+            txn,
+            entityType: 'account',
+            entityKey: id.toString(),
+            operation: 'upsert',
+            payload: {...acc.toMap(), 'id': id},
+          );
+          inserted = true;
+        }
+        await txn.insert(
+          'settings',
+          {'key': _accountsBackfillKey, 'value': 'true'},
+          conflictAlgorithm: ConflictAlgorithm.replace,
         );
-        await db.insert('accounts', ccAcc.toMap());
+      });
+      if (inserted) {
+        _notifySyncQueueChanged();
         maps = await db.query('accounts', orderBy: 'is_default DESC, id ASC');
       }
     }
@@ -767,7 +849,7 @@ class DatabaseHelper {
       SELECT 
         a.id,
         CASE 
-          WHEN (LOWER(a.name) LIKE '%credit card%') THEN
+          WHEN (a.is_credit_card = 1 OR LOWER(a.name) LIKE '%credit card%') THEN
             a.opening_balance 
             + COALESCE((SELECT SUM(amount) FROM expenses WHERE account_id = a.id), 0)
             + COALESCE((SELECT SUM(amount) FROM transfers WHERE from_account_id = a.id), 0)
@@ -808,7 +890,7 @@ class DatabaseHelper {
       SELECT 
         a.id,
         CASE 
-          WHEN (LOWER(a.name) LIKE '%credit card%') THEN
+          WHEN (a.is_credit_card = 1 OR LOWER(a.name) LIKE '%credit card%') THEN
             COALESCE((SELECT SUM(amount) FROM expenses WHERE account_id = a.id AND date >= ? AND date <= ?), 0)
             + COALESCE((SELECT SUM(amount) FROM transfers WHERE from_account_id = a.id AND date >= ? AND date <= ?), 0)
             - COALESCE((SELECT SUM(amount) FROM incomes WHERE account_id = a.id AND date >= ? AND date <= ?), 0)
@@ -852,7 +934,7 @@ class DatabaseHelper {
       SELECT 
         a.id,
         CASE 
-          WHEN (LOWER(a.name) LIKE '%credit card%') THEN
+          WHEN (a.is_credit_card = 1 OR LOWER(a.name) LIKE '%credit card%') THEN
             a.opening_balance 
             + COALESCE((SELECT SUM(amount) FROM expenses WHERE account_id = a.id AND date <= ?), 0)
             + COALESCE((SELECT SUM(amount) FROM transfers WHERE from_account_id = a.id AND date <= ?), 0)
@@ -2009,6 +2091,8 @@ class DatabaseHelper {
     }
   }
 
+  /// Legacy one-off repair for very old corrupted imports. Destructive and not
+  /// sync-aware, so it is deliberately not called from the regular import flow.
   Future<void> cleanupCorruptedImportData() async {
     final db = await database;
     await syncDefaultCategories();
@@ -2303,11 +2387,17 @@ class DatabaseHelper {
 
   // --- OFFLINE-FIRST SYNC QUEUE OPERATIONS ---
 
+  /// Items that keep failing are retried after everything else and given up on
+  /// after [maxSyncAttempts], so one bad record can't block the whole queue.
+  static const int maxSyncAttempts = 25;
+
   Future<List<Map<String, dynamic>>> getPendingSyncItems({int limit = 20}) async {
     final db = await database;
     return await db.query(
       'sync_queue',
-      orderBy: 'created_at ASC, id ASC',
+      where: 'attempts < ?',
+      whereArgs: [maxSyncAttempts],
+      orderBy: 'attempts ASC, created_at ASC, id ASC',
       limit: limit,
     );
   }
@@ -2318,11 +2408,27 @@ class DatabaseHelper {
     return Sqflite.firstIntValue(res) ?? 0;
   }
 
-  Future<void> markSyncItemsProcessed(List<int> queueIds) async {
+  /// Deletes processed queue rows. When [sentVersions] (queue id -> updated_at at the
+  /// time the row was read) is given, a row edited while its batch was in flight is
+  /// kept, so the newer change is pushed on the next pass instead of being lost.
+  Future<void> markSyncItemsProcessed(
+    List<int> queueIds, {
+    Map<int, int>? sentVersions,
+  }) async {
     if (queueIds.isEmpty) return;
     final db = await database;
-    final placeholders = List.filled(queueIds.length, '?').join(',');
-    await db.delete('sync_queue', where: 'id IN ($placeholders)', whereArgs: queueIds);
+    if (sentVersions == null) {
+      final placeholders = List.filled(queueIds.length, '?').join(',');
+      await db.delete('sync_queue', where: 'id IN ($placeholders)', whereArgs: queueIds);
+      return;
+    }
+    final batch = db.batch();
+    for (final id in queueIds) {
+      final version = sentVersions[id];
+      if (version == null) continue;
+      batch.delete('sync_queue', where: 'id = ? AND updated_at = ?', whereArgs: [id, version]);
+    }
+    await batch.commit(noResult: true);
   }
 
   Future<void> markSyncItemFailed(int queueId, String error) async {
@@ -2529,9 +2635,26 @@ class DatabaseHelper {
     return result;
   }
 
-  Future<void> clearAllData() async {
+  /// Deletes all financial data and re-seeds defaults.
+  ///
+  /// With [keepSession] (the in-app "Clear All Data" action) the user stays signed in,
+  /// device-local settings such as the backend URL are kept, and the user's cloud
+  /// workspace is cleared and re-seeded through the sync queue. Without it (a full
+  /// reset) the session and data owner are forgotten too, and nothing is queued, so
+  /// no later sign-in can receive a stray `clear_all`.
+  Future<void> clearAllData({bool keepSession = false}) async {
     final db = await database;
     await db.transaction((txn) async {
+      // Connection settings belong to the device, not the account, so they always survive.
+      final keysToKeep = keepSession
+          ? _localOnlySettingKeys.toList()
+          : const ['backend_api_url', 'backend_url_migrated_v9', 'cloud_sync_enabled'];
+      final preserved = await txn.query(
+        'settings',
+        where: 'key IN (${List.filled(keysToKeep.length, '?').join(',')})',
+        whereArgs: keysToKeep,
+      );
+
       await txn.delete('expenses');
       await txn.delete('incomes');
       await txn.delete('transfers');
@@ -2540,33 +2663,61 @@ class DatabaseHelper {
       await txn.delete('settings');
       await txn.delete('sync_queue');
 
-      // Re-seed default categories
-      for (final cat in Category.defaultCategories) {
-        await txn.insert('categories', cat.toMap());
-      }
-
-      // Re-seed default accounts
-      for (final acc in Account.defaultAccounts) {
-        await txn.insert('accounts', acc.toMap());
-      }
-
-      // Re-seed settings
+      // Re-seed default settings, then restore device-local keys (session, backend URL).
       final defaultSettings = AppSettings();
       for (final entry in defaultSettings.toMap().entries) {
         await txn.insert('settings', {'key': entry.key, 'value': entry.value});
       }
+      for (final row in preserved) {
+        await txn.insert('settings', row, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
 
+      if (keepSession) {
+        // Server must be wiped before the re-seeded defaults are pushed:
+        // the queue is drained in insertion order.
+        await _enqueueSync(
+          txn,
+          entityType: 'workspace',
+          entityKey: 'clear_all',
+          operation: 'clear_all',
+          payload: {'reason': 'clear_all'},
+        );
+      } else {
+        await txn.insert(
+          'settings',
+          {'key': 'cloud_initial_sync_done', 'value': 'false'},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+
+      for (final cat in [...Category.defaultCategories, ...Category.defaultIncomeCategories]) {
+        final id = await txn.insert('categories', cat.toMap());
+        if (keepSession) {
+          await _enqueueSync(
+            txn,
+            entityType: 'category',
+            entityKey: id.toString(),
+            operation: 'upsert',
+            payload: {...cat.toMap(), 'id': id},
+          );
+        }
+      }
+      for (final acc in Account.defaultAccounts) {
+        final id = await txn.insert('accounts', acc.toMap());
+        if (keepSession) {
+          await _enqueueSync(
+            txn,
+            entityType: 'account',
+            entityKey: id.toString(),
+            operation: 'upsert',
+            payload: {...acc.toMap(), 'id': id},
+          );
+        }
+      }
       await txn.insert(
         'settings',
-        {'key': 'cloud_initial_sync_done', 'value': 'false'},
+        {'key': _accountsBackfillKey, 'value': 'true'},
         conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-      await _enqueueSync(
-        txn,
-        entityType: 'workspace',
-        entityKey: 'clear_all',
-        operation: 'clear_all',
-        payload: {'reason': 'clear_all'},
       );
     });
     _notifySyncQueueChanged();

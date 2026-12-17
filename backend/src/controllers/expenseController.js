@@ -1,30 +1,30 @@
-import { env } from '../config/env.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { Expense } from '../models/Expense.js';
 import { normalizeExpensePayload } from '../services/syncService.js';
 import { allocateNextLocalId } from '../utils/defaults.js';
+import { optionalInt, optionalIsoDate, parseLimit, parseLocalId, searchFilter } from '../utils/validation.js';
 
 export const listExpenses = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = req.targetWorkspaceId;
   const filter = { workspaceId };
 
-  if (req.query.categoryId) {
-    filter.categoryId = Number(req.query.categoryId);
-  }
-  if (req.query.accountId) {
-    filter.accountId = Number(req.query.accountId);
-  }
-  if (req.query.startDate || req.query.endDate) {
+  const categoryId = optionalInt(req.query.categoryId);
+  const accountId = optionalInt(req.query.accountId);
+  const startDate = optionalIsoDate(req.query.startDate);
+  const endDate = optionalIsoDate(req.query.endDate);
+  const search = searchFilter(req.query.search);
+
+  if (categoryId !== undefined) filter.categoryId = categoryId;
+  if (accountId !== undefined) filter.accountId = accountId;
+  if (startDate || endDate) {
     filter.date = {};
-    if (req.query.startDate) filter.date.$gte = String(req.query.startDate).slice(0, 10);
-    if (req.query.endDate) filter.date.$lte = String(req.query.endDate).slice(0, 10);
+    if (startDate) filter.date.$gte = startDate;
+    if (endDate) filter.date.$lte = endDate;
   }
-  if (req.query.search && String(req.query.search).trim()) {
-    filter.note = { $regex: String(req.query.search).trim(), $options: 'i' };
-  }
+  if (search) filter.note = search;
 
   const sortOrder = req.query.sort === 'asc' ? 1 : -1;
-  const limit = req.query.limit ? Math.min(500, Math.max(1, Number(req.query.limit))) : 500;
+  const limit = parseLimit(req.query.limit);
 
   const expenses = await Expense.find(filter)
     .sort({ date: sortOrder, time: sortOrder, localId: sortOrder })
@@ -35,11 +35,17 @@ export const listExpenses = asyncHandler(async (req, res) => {
 });
 
 export const createExpenses = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = req.targetWorkspaceId;
   const rawItems = Array.isArray(req.body?.items) ? req.body.items : [req.body];
 
   if (rawItems.length === 0) {
     return res.status(400).json({ ok: false, error: 'At least one expense item is required' });
+  }
+  if (rawItems.length > 500) {
+    return res.status(400).json({ ok: false, error: 'At most 500 expenses can be created per request' });
+  }
+  if (rawItems.some((raw) => !raw || typeof raw !== 'object' || Array.isArray(raw))) {
+    return res.status(400).json({ ok: false, error: 'Each expense item must be an object' });
   }
 
   let nextId = await allocateNextLocalId(Expense, workspaceId);
@@ -52,7 +58,7 @@ export const createExpenses = asyncHandler(async (req, res) => {
     const saved = await Expense.findOneAndUpdate(
       { workspaceId, localId: normalized.localId },
       { $set: { ...normalized, workspaceId } },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     ).lean();
     created.push(saved);
   }
@@ -64,8 +70,8 @@ export const createExpenses = asyncHandler(async (req, res) => {
 });
 
 export const updateExpense = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
   const existing = await Expense.findOne({ workspaceId, localId }).lean();
   if (!existing) {
     return res.status(404).json({ ok: false, error: 'Expense not found' });
@@ -84,15 +90,15 @@ export const updateExpense = asyncHandler(async (req, res) => {
   const updated = await Expense.findOneAndUpdate(
     { workspaceId, localId },
     { $set: { ...merged, workspaceId } },
-    { new: true }
+    { returnDocument: 'after' }
   ).lean();
 
   res.json({ ok: true, data: updated });
 });
 
 export const deleteExpense = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
   const result = await Expense.deleteOne({ workspaceId, localId });
   if (result.deletedCount === 0) {
     return res.status(404).json({ ok: false, error: 'Expense not found' });

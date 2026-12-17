@@ -6,14 +6,11 @@ import { User } from '../models/User.js';
 import { ensureSeededIfEmpty } from '../utils/defaults.js';
 import {
   hashPassword,
-  signToken,
+  signUserToken,
   verifyMasterCredentials,
   verifyPassword,
 } from '../utils/auth.js';
-
-function isValidEmail(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
-}
+import { isValidEmail, validatePassword } from '../utils/validation.js';
 
 function serializeUser(user) {
   return {
@@ -26,17 +23,25 @@ function serializeUser(user) {
   };
 }
 
+// Used to equalise response time when the email is unknown (prevents user enumeration by timing).
+let dummyHashPromise = null;
+function getDummyHash() {
+  dummyHashPromise ??= hashPassword(crypto.randomBytes(16).toString('hex'));
+  return dummyHashPromise;
+}
+
 export const registerUser = asyncHandler(async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
-  const name = String(req.body?.name || '').trim();
+  const name = String(req.body?.name || '').trim().slice(0, 100);
   const hasExistingData = Boolean(req.body?.hasExistingData);
 
   if (!isValidEmail(email)) {
     return res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+  const passwordError = validatePassword(password);
+  if (passwordError) {
+    return res.status(400).json({ ok: false, error: passwordError });
   }
 
   const existing = await User.findOne({ email }).lean();
@@ -47,30 +52,22 @@ export const registerUser = asyncHandler(async (req, res) => {
     });
   }
 
-  const userId = `usr_${crypto.randomUUID()}`;
-  const passwordHash = hashPassword(password);
-
   const user = await User.create({
-    userId,
+    userId: `usr_${crypto.randomUUID()}`,
     email,
     name,
-    passwordHash,
+    passwordHash: await hashPassword(password),
     hasMigratedLocalData: hasExistingData,
     lastLoginAt: new Date(),
   });
 
   if (!hasExistingData) {
-    await ensureSeededIfEmpty({ Account, Category }, userId);
+    await ensureSeededIfEmpty({ Account, Category }, user.userId);
   }
-
-  const token = signToken(
-    { role: 'user', userId: user.userId, email: user.email },
-    { expiresInSeconds: 60 * 60 * 24 * 90 }
-  );
 
   res.status(201).json({
     ok: true,
-    token,
+    token: signUserToken(user),
     user: serializeUser(user),
   });
 });
@@ -79,26 +76,22 @@ export const loginUser = asyncHandler(async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
 
-  if (!isValidEmail(email) || !password) {
+  if (!isValidEmail(email) || !password || password.length > 256) {
     return res.status(400).json({ ok: false, error: 'Email and password are required.' });
   }
 
   const user = await User.findOne({ email });
-  if (!user || !verifyPassword(password, user.passwordHash)) {
+  const passwordOk = await verifyPassword(password, user ? user.passwordHash : await getDummyHash());
+  if (!user || !passwordOk) {
     return res.status(401).json({ ok: false, error: 'Invalid email or password.' });
   }
 
   user.lastLoginAt = new Date();
   await user.save();
 
-  const token = signToken(
-    { role: 'user', userId: user.userId, email: user.email },
-    { expiresInSeconds: 60 * 60 * 24 * 90 }
-  );
-
   res.json({
     ok: true,
-    token,
+    token: signUserToken(user),
     user: serializeUser(user),
   });
 });
@@ -111,20 +104,15 @@ export const resetWithMaster = asyncHandler(async (req, res) => {
   const newPassword = String(req.body?.newPassword || '');
 
   if (!verifyMasterCredentials(masterId, masterPassword)) {
-    return res.status(401).json({
-      ok: false,
-      error: 'Invalid Master ID or Master Password.',
-    });
+    return res.status(401).json({ ok: false, error: 'Invalid Master ID or Master Password.' });
   }
 
   if (!isValidEmail(currentEmail)) {
     return res.status(400).json({ ok: false, error: 'Enter the current account email to reset.' });
   }
-  if (newPassword.length < 6) {
-    return res.status(400).json({
-      ok: false,
-      error: 'New password must be at least 6 characters.',
-    });
+  const passwordError = validatePassword(newPassword, 'New password');
+  if (passwordError) {
+    return res.status(400).json({ ok: false, error: passwordError });
   }
   if (newEmailRaw && !isValidEmail(newEmailRaw)) {
     return res.status(400).json({ ok: false, error: 'New email format is invalid.' });
@@ -132,47 +120,33 @@ export const resetWithMaster = asyncHandler(async (req, res) => {
 
   const user = await User.findOne({ email: currentEmail });
   if (!user) {
-    return res.status(404).json({
-      ok: false,
-      error: `No registered account found for ${currentEmail}.`,
-    });
+    return res.status(404).json({ ok: false, error: `No registered account found for ${currentEmail}.` });
   }
 
   if (newEmailRaw && newEmailRaw !== user.email) {
     const taken = await User.findOne({ email: newEmailRaw }).lean();
     if (taken) {
-      return res.status(409).json({
-        ok: false,
-        error: `Email ${newEmailRaw} is already used by another user.`,
-      });
+      return res.status(409).json({ ok: false, error: `Email ${newEmailRaw} is already used by another user.` });
     }
     user.email = newEmailRaw;
   }
 
-  user.passwordHash = hashPassword(newPassword);
+  user.passwordHash = await hashPassword(newPassword);
+  user.tokenVersion = (user.tokenVersion || 0) + 1; // sign out every other device
   user.lastLoginAt = new Date();
   await user.save();
-
-  const token = signToken(
-    { role: 'user', userId: user.userId, email: user.email },
-    { expiresInSeconds: 60 * 60 * 24 * 90 }
-  );
 
   res.json({
     ok: true,
     message: 'Credentials updated successfully.',
-    token,
+    token: signUserToken(user),
     user: serializeUser(user),
   });
 });
 
 export const getCurrentUser = asyncHandler(async (req, res) => {
   if (req.auth?.role === 'admin') {
-    return res.json({
-      ok: true,
-      role: 'admin',
-      admin: { id: req.auth.adminId },
-    });
+    return res.json({ ok: true, role: 'admin', admin: { id: req.auth.adminId } });
   }
 
   const user = await User.findOne({ userId: req.auth.userId }).lean();
@@ -180,9 +154,5 @@ export const getCurrentUser = asyncHandler(async (req, res) => {
     return res.status(404).json({ ok: false, error: 'User not found' });
   }
 
-  res.json({
-    ok: true,
-    role: 'user',
-    user: serializeUser(user),
-  });
+  res.json({ ok: true, role: 'user', user: serializeUser(user) });
 });

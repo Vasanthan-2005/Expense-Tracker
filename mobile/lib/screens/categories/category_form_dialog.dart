@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../models/category.dart';
 import '../../providers/category_provider.dart';
+import '../../core/utils/currency_formatter.dart';
 
 class CategoryFormDialog extends StatefulWidget {
   final Category? existingCategory;
@@ -127,7 +128,7 @@ class _CategoryFormDialogState extends State<CategoryFormDialog> {
     if (!_isIncome) {
       final budgetText = _budgetController.text.trim();
       if (budgetText.isNotEmpty) {
-        final doubleVal = double.tryParse(budgetText);
+        final doubleVal = parseMoneyInput(budgetText);
         if (doubleVal != null && doubleVal >= 0) {
           budgetPaise = (doubleVal * 100).round();
         }

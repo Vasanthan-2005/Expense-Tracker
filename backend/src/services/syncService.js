@@ -124,7 +124,7 @@ export async function applySyncOperation(workspaceId, item) {
       await Expense.findOneAndUpdate(
         { workspaceId, localId: doc.localId },
         { $set: { ...doc, workspaceId } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       return;
     }
@@ -138,7 +138,7 @@ export async function applySyncOperation(workspaceId, item) {
       await Income.findOneAndUpdate(
         { workspaceId, localId: doc.localId },
         { $set: { ...doc, workspaceId } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       return;
     }
@@ -152,7 +152,7 @@ export async function applySyncOperation(workspaceId, item) {
       await Transfer.findOneAndUpdate(
         { workspaceId, localId: doc.localId },
         { $set: { ...doc, workspaceId } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       return;
     }
@@ -196,7 +196,7 @@ export async function applySyncOperation(workspaceId, item) {
       await Account.findOneAndUpdate(
         { workspaceId, localId: doc.localId },
         { $set: { ...doc, workspaceId } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       return;
     }
@@ -242,7 +242,7 @@ export async function applySyncOperation(workspaceId, item) {
       await Category.findOneAndUpdate(
         { workspaceId, localId: doc.localId },
         { $set: { ...doc, workspaceId } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       return;
     }
@@ -258,7 +258,7 @@ export async function applySyncOperation(workspaceId, item) {
       await Setting.findOneAndUpdate(
         { workspaceId, key },
         { $set: { workspaceId, key, value, updatedAtMs: Date.now() } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
       return;
     }

@@ -1,4 +1,3 @@
-import { env } from '../config/env.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { processSyncBatch, processSnapshotSync } from '../services/syncService.js';
 import { Account } from '../models/Account.js';
@@ -8,29 +7,18 @@ import { Income } from '../models/Income.js';
 import { Transfer } from '../models/Transfer.js';
 import { Setting } from '../models/Setting.js';
 import { SyncState } from '../models/SyncState.js';
-import { User } from '../models/User.js';
 
-async function ensureUserRecordForSync(req, workspaceId) {
-  if (req.auth?.role !== 'user' || !req.auth?.userId || !req.auth?.email) return;
-  await User.findOneAndUpdate(
-    { userId: workspaceId },
-    {
-      $setOnInsert: {
-        userId: workspaceId,
-        email: String(req.auth.email).toLowerCase(),
-        name: '',
-        passwordHash: 'migrated_reset_required',
-        hasMigratedLocalData: true,
-        lastLoginAt: new Date(),
-      },
-    },
-    { upsert: true }
-  );
-}
+const MAX_BATCH_ITEMS = 500;
+const MAX_SNAPSHOT_RECORDS_PER_TYPE = 5000;
+const SNAPSHOT_KEYS = ['accounts', 'categories', 'expenses', 'incomes', 'transfers', 'settings'];
 
 export const syncBatch = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = req.targetWorkspaceId;
   const items = Array.isArray(req.body?.items) ? req.body.items : [];
+
+  if (items.length > MAX_BATCH_ITEMS) {
+    return res.status(400).json({ ok: false, error: `At most ${MAX_BATCH_ITEMS} sync items per batch.` });
+  }
 
   if (items.length === 0) {
     return res.json({
@@ -42,7 +30,6 @@ export const syncBatch = asyncHandler(async (req, res) => {
     });
   }
 
-  await ensureUserRecordForSync(req, workspaceId);
   const result = await processSyncBatch(workspaceId, items);
   res.json({
     ok: result.failed.length === 0,
@@ -54,9 +41,26 @@ export const syncBatch = asyncHandler(async (req, res) => {
 });
 
 export const syncSnapshot = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
-  await ensureUserRecordForSync(req, workspaceId);
-  const result = await processSnapshotSync(workspaceId, req.body || {});
+  const workspaceId = req.targetWorkspaceId;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+
+  for (const key of SNAPSHOT_KEYS) {
+    if (body[key] === undefined) continue;
+    if (!Array.isArray(body[key])) {
+      return res.status(400).json({ ok: false, error: `Snapshot field "${key}" must be an array.` });
+    }
+    if (body[key].length > MAX_SNAPSHOT_RECORDS_PER_TYPE) {
+      return res.status(400).json({
+        ok: false,
+        error: `Snapshot field "${key}" exceeds ${MAX_SNAPSHOT_RECORDS_PER_TYPE} records; send it in chunks.`,
+      });
+    }
+    if (body[key].some((row) => !row || typeof row !== 'object')) {
+      return res.status(400).json({ ok: false, error: `Snapshot field "${key}" contains invalid records.` });
+    }
+  }
+
+  const result = await processSnapshotSync(workspaceId, body);
   res.json({
     ok: true,
     workspaceId,
@@ -66,7 +70,7 @@ export const syncSnapshot = asyncHandler(async (req, res) => {
 });
 
 export const getSyncStatus = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = req.targetWorkspaceId;
   const [syncState, expenses, incomes, transfers, accounts, categories, settings] =
     await Promise.all([
       SyncState.findOne({ workspaceId }).lean(),

@@ -5,6 +5,7 @@ import '../../models/transfer.dart';
 import '../../providers/account_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../core/utils/date_formatter.dart';
+import '../../core/utils/currency_formatter.dart';
 
 class TransferMoneyScreen extends StatefulWidget {
   final Transfer? existingTransfer;
@@ -87,7 +88,7 @@ class _TransferMoneyScreenState extends State<TransferMoneyScreen> {
       return;
     }
 
-    final doubleAmount = double.tryParse(amountText);
+    final doubleAmount = parseMoneyInput(amountText);
     if (doubleAmount == null || doubleAmount <= 0) {
       _showSnackBar('Please enter a valid positive amount');
       return;

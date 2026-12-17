@@ -1012,7 +1012,7 @@ class AccountsScreen extends StatelessWidget {
                   ),
                   onPressed: () {
                     final raw = amountController.text.trim();
-                    final parsed = double.tryParse(raw);
+                    final parsed = parseMoneyInput(raw);
                     if (parsed == null || parsed <= 0) {
                       setDialogState(() {
                         errorText = 'Please enter a valid amount';
