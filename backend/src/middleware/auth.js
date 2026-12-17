@@ -1,5 +1,8 @@
+import mongoose from 'mongoose';
 import { env } from '../config/env.js';
-import { verifyToken } from '../utils/auth.js';
+import { User } from '../models/User.js';
+import { isAdminTokenCurrent, verifyToken } from '../utils/auth.js';
+import { asyncHandler } from './errorHandler.js';
 
 export function extractBearerToken(req) {
   const authHeader = req.headers.authorization || '';
@@ -10,46 +13,75 @@ export function extractBearerToken(req) {
   return typeof alt === 'string' ? alt.trim() : null;
 }
 
-export function requireAuth(req, res, next) {
-  const token = extractBearerToken(req);
-  const decoded = verifyToken(token);
-  if (!decoded) {
-    return res.status(401).json({
+/** Normalises a client-supplied workspace id (query values may arrive as arrays). */
+function readWorkspaceParam(value) {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== 'string') return '';
+  return raw.trim().slice(0, 128);
+}
+
+/**
+ * Responds 503 immediately when MongoDB is not connected, instead of letting
+ * Mongoose buffer the query and time out after several seconds.
+ */
+export function requireDatabase(_req, res, next) {
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(503).json({
       ok: false,
-      error: 'Authentication required. Please log in.',
+      error: 'Database is temporarily unavailable. Please retry shortly.',
     });
   }
-
-  req.auth = decoded;
-
-  if (decoded.role === 'admin') {
-    req.targetWorkspaceId = String(
-      req.query?.workspaceId || req.body?.workspaceId || env.defaultWorkspaceId
-    );
-  } else {
-    req.targetWorkspaceId = String(decoded.userId || '');
-    if (!req.targetWorkspaceId) {
-      return res.status(401).json({ ok: false, error: 'Invalid user session token' });
-    }
-  }
-
   next();
 }
 
-export function requireAdmin(req, res, next) {
-  const token = extractBearerToken(req);
-  const decoded = verifyToken(token);
+export const requireAuth = asyncHandler(async (req, res, next) => {
+  const decoded = verifyToken(extractBearerToken(req));
   if (!decoded) {
+    return res.status(401).json({ ok: false, error: 'Authentication required. Please log in.' });
+  }
+
+  if (decoded.role === 'admin') {
+    if (!isAdminTokenCurrent(decoded)) {
+      return res.status(401).json({ ok: false, error: 'Admin session expired. Please log in again.' });
+    }
+    req.auth = decoded;
+    req.targetWorkspaceId =
+      readWorkspaceParam(req.query?.workspaceId) ||
+      readWorkspaceParam(req.body?.workspaceId) ||
+      env.defaultWorkspaceId;
+    return next();
+  }
+
+  const userId = typeof decoded.userId === 'string' ? decoded.userId : '';
+  if (!userId) {
+    return res.status(401).json({ ok: false, error: 'Invalid user session token' });
+  }
+
+  // Tokens are revoked when the account is deleted or its credentials are reset.
+  const user = await User.findOne({ userId }).select('userId email tokenVersion').lean();
+  if (!user || (user.tokenVersion || 0) !== (decoded.tv || 0)) {
     return res.status(401).json({
       ok: false,
-      error: 'Admin login required.',
+      code: 'SESSION_REVOKED',
+      error: 'Your session has expired. Please sign in again.',
     });
   }
+
+  req.auth = { ...decoded, email: user.email };
+  req.targetWorkspaceId = userId;
+  next();
+});
+
+export function requireAdmin(req, res, next) {
+  const decoded = verifyToken(extractBearerToken(req));
+  if (!decoded) {
+    return res.status(401).json({ ok: false, error: 'Admin login required.' });
+  }
   if (decoded.role !== 'admin') {
-    return res.status(403).json({
-      ok: false,
-      error: 'Master admin access required.',
-    });
+    return res.status(403).json({ ok: false, error: 'Master admin access required.' });
+  }
+  if (!isAdminTokenCurrent(decoded)) {
+    return res.status(401).json({ ok: false, error: 'Admin session expired. Please log in again.' });
   }
 
   req.auth = decoded;

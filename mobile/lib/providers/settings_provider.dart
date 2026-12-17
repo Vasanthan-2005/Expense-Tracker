@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 
 import '../models/app_settings.dart';
 import '../core/database/database_helper.dart';
@@ -229,12 +229,28 @@ class SettingsProvider with ChangeNotifier {
     await DatabaseHelper.instance.updateSetting('monthly_expense_enabled', enabled ? 'true' : 'false');
   }
 
-  Future<void> setBackendUrl(String url) async {
+  /// Validates a backend URL; returns an error message or null when acceptable.
+  /// Release builds require HTTPS (cleartext traffic is disabled on Android).
+  static String? validateBackendUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return 'Enter a full URL, e.g. https://api.example.com';
+    }
+    if (uri.scheme == 'https') return null;
+    if (uri.scheme == 'http' && !kReleaseMode) return null;
+    return 'The server URL must start with https://';
+  }
+
+  /// Saves the backend URL. Returns an error message (and saves nothing) if invalid.
+  Future<String?> setBackendUrl(String url) async {
     final trimmed = url.trim().replaceAll(RegExp(r'/+$'), '').replaceFirst(RegExp(r'/api$'), '');
     final cleanUrl = trimmed.isEmpty ? AppSettings.defaultBackendUrl : trimmed;
+    final error = validateBackendUrl(cleanUrl);
+    if (error != null) return error;
     _settings = _settings.copyWith(backendUrl: cleanUrl);
     notifyListeners();
     await DatabaseHelper.instance.setLocalMetaSetting('backend_api_url', cleanUrl);
+    return null;
   }
 
   Future<void> setCloudSyncEnabled(bool enabled) async {
@@ -265,9 +281,16 @@ class SettingsProvider with ChangeNotifier {
   }
 
   Future<void> clearUserSession() async {
+    final db = DatabaseHelper.instance;
+    // Remember who owns the local data (installs from before ownership tracking
+    // may not have it yet) so another account can't sign in and absorb it.
+    final currentUserId = _settings.authUserId;
+    final owner = await db.getSettingValue('auth_owner_user_id');
+    if ((owner == null || owner.isEmpty) && currentUserId != null && currentUserId.isNotEmpty) {
+      await db.setLocalMetaSetting('auth_owner_user_id', currentUserId);
+    }
     _settings = _settings.copyWith(clearAuth: true);
     notifyListeners();
-    final db = DatabaseHelper.instance;
     await db.setLocalMetaSetting('auth_user_id', '');
     await db.setLocalMetaSetting('auth_email', '');
     await db.setLocalMetaSetting('auth_user_name', '');

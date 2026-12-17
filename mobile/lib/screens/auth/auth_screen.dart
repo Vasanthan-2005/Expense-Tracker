@@ -61,7 +61,32 @@ class _AuthScreenState extends State<AuthScreen> {
     }
   }
 
-  Future<void> _submit() async {
+  Future<bool> _confirmDiscardLocalData(String message) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Different account'),
+        content: Text(
+          '$message\n\nErasing removes every expense, income, transfer and account stored '
+          'on this device. Data already synced to the other account stays on the server.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Theme.of(ctx).colorScheme.error),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Erase & Continue'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
+  Future<void> _submit({bool discardLocalData = false}) async {
     FocusScope.of(context).unfocus();
     setState(() {
       _errorMessage = null;
@@ -86,9 +111,17 @@ class _AuthScreenState extends State<AuthScreen> {
         email: email,
         password: password,
         name: _nameController.text.trim(),
+        discardLocalData: discardLocalData,
       );
 
       if (!mounted) return;
+      if (result.requiresLocalDataReset) {
+        setState(() => _isSubmitting = false);
+        if (await _confirmDiscardLocalData(result.message ?? '') && mounted) {
+          await _submit(discardLocalData: true);
+        }
+        return;
+      }
       if (!result.success) {
         setState(() {
           _errorMessage = result.message ?? 'Could not create account.';
@@ -108,9 +141,17 @@ class _AuthScreenState extends State<AuthScreen> {
         settingsProvider: settingsProvider,
         email: email,
         password: password,
+        discardLocalData: discardLocalData,
       );
 
       if (!mounted) return;
+      if (result.requiresLocalDataReset) {
+        setState(() => _isSubmitting = false);
+        if (await _confirmDiscardLocalData(result.message ?? '') && mounted) {
+          await _submit(discardLocalData: true);
+        }
+        return;
+      }
       if (!result.success) {
         setState(() {
           _errorMessage = result.message ?? 'Sign in failed.';
@@ -287,8 +328,13 @@ class _AuthScreenState extends State<AuthScreen> {
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
           FilledButton(
             onPressed: () async {
-              await settingsProvider.setBackendUrl(ctrl.text);
-              if (ctx.mounted) Navigator.pop(ctx);
+              final error = await settingsProvider.setBackendUrl(ctrl.text);
+              if (!ctx.mounted) return;
+              if (error != null) {
+                ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(error)));
+                return;
+              }
+              Navigator.pop(ctx);
             },
             child: const Text('Save'),
           ),

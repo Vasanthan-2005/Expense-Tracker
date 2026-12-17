@@ -1,4 +1,3 @@
-import { env } from '../config/env.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { Account } from '../models/Account.js';
 import { Category } from '../models/Category.js';
@@ -8,13 +7,14 @@ import { Transfer } from '../models/Transfer.js';
 import { computeAccountsWithBalances } from '../services/analyticsService.js';
 import { normalizeAccountPayload } from '../services/syncService.js';
 import { allocateNextLocalId, ensureSeededIfEmpty } from '../utils/defaults.js';
+import { optionalMonth, optionalYear, parseLocalId } from '../utils/validation.js';
 
 export const listAccounts = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = req.targetWorkspaceId;
   await ensureSeededIfEmpty({ Account, Category }, workspaceId);
 
-  const year = req.query.year ? Number(req.query.year) : undefined;
-  const month = req.query.month ? Number(req.query.month) : undefined;
+  const year = optionalYear(req.query.year);
+  const month = optionalMonth(req.query.month);
 
   const [accounts, expenses, incomes, transfers] = await Promise.all([
     Account.find({ workspaceId }).sort({ isDefault: -1, localId: 1 }).lean(),
@@ -36,7 +36,7 @@ export const listAccounts = asyncHandler(async (req, res) => {
 });
 
 export const createAccount = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = req.targetWorkspaceId;
   const nextId = await allocateNextLocalId(Account, workspaceId);
   const normalized = normalizeAccountPayload(req.body, nextId);
 
@@ -47,15 +47,15 @@ export const createAccount = asyncHandler(async (req, res) => {
   const saved = await Account.findOneAndUpdate(
     { workspaceId, localId: normalized.localId },
     { $set: { ...normalized, workspaceId } },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: 'after' }
   ).lean();
 
   res.status(201).json({ ok: true, data: saved });
 });
 
 export const updateAccount = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
   const existing = await Account.findOne({ workspaceId, localId }).lean();
   if (!existing) {
     return res.status(404).json({ ok: false, error: 'Account not found' });
@@ -76,21 +76,21 @@ export const updateAccount = asyncHandler(async (req, res) => {
   const updated = await Account.findOneAndUpdate(
     { workspaceId, localId },
     { $set: { ...normalized, workspaceId } },
-    { new: true }
+    { returnDocument: 'after' }
   ).lean();
 
   res.json({ ok: true, data: updated });
 });
 
 export const setDefaultAccount = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
 
   await Account.updateMany({ workspaceId }, { $set: { isDefault: false } });
   const updated = await Account.findOneAndUpdate(
     { workspaceId, localId },
     { $set: { isDefault: true, updatedAtMs: Date.now() } },
-    { new: true }
+    { returnDocument: 'after' }
   ).lean();
 
   if (!updated) {
@@ -100,14 +100,14 @@ export const setDefaultAccount = asyncHandler(async (req, res) => {
 });
 
 export const setAccountBalanceMode = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
   const balanceMode = req.body?.balanceMode === 'monthly' ? 'monthly' : 'overall';
 
   const updated = await Account.findOneAndUpdate(
     { workspaceId, localId },
     { $set: { balanceMode, updatedAtMs: Date.now() } },
-    { new: true }
+    { returnDocument: 'after' }
   ).lean();
 
   if (!updated) {
@@ -117,8 +117,8 @@ export const setAccountBalanceMode = asyncHandler(async (req, res) => {
 });
 
 export const deleteAccount = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
 
   const count = await Account.countDocuments({ workspaceId });
   if (count <= 1) {

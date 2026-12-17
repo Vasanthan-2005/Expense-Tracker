@@ -538,7 +538,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
 
     if (confirmed == true) {
-      await DatabaseHelper.instance.clearAllData();
+      await DatabaseHelper.instance.clearAllData(keepSession: true);
       if (mounted) {
         await context.read<ExpenseProvider>().refreshAll();
         if (mounted) await context.read<AccountProvider>().refreshAccounts();
@@ -701,7 +701,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               if (text.isEmpty) {
                 await settingsProvider.setOverallMonthlyBudget(null);
               } else {
-                final doubleVal = double.tryParse(text);
+                final doubleVal = parseMoneyInput(text);
                 if (doubleVal != null && doubleVal > 0) {
                   final paise = (doubleVal * 100).round();
                   await settingsProvider.setOverallMonthlyBudget(paise);
@@ -777,7 +777,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               if (text.isEmpty) {
                 await settingsProvider.setSalaryCreditAmount(null);
               } else {
-                final val = double.tryParse(text);
+                final val = parseMoneyInput(text);
                 if (val != null && val > 0) {
                   await settingsProvider.setSalaryCreditAmount((val * 100).round());
                 }
@@ -852,7 +852,7 @@ class _SettingsScreenState extends State<SettingsScreen>
               if (text.isEmpty) {
                 await settingsProvider.setMonthlyExpenseAmount(null);
               } else {
-                final val = double.tryParse(text);
+                final val = parseMoneyInput(text);
                 if (val != null && val > 0) {
                   await settingsProvider.setMonthlyExpenseAmount((val * 100).round());
                 }
@@ -994,9 +994,14 @@ class _SettingsScreenState extends State<SettingsScreen>
           ),
           FilledButton(
             onPressed: () async {
-              await settingsProvider.setBackendUrl(controller.text);
+              final error = await settingsProvider.setBackendUrl(controller.text);
+              if (!ctx.mounted) return;
+              if (error != null) {
+                ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(error)));
+                return;
+              }
               SyncService.instance.scheduleBackgroundPush(delay: const Duration(milliseconds: 300));
-              if (ctx.mounted) Navigator.pop(ctx);
+              Navigator.pop(ctx);
             },
             child: const Text('Save'),
           ),

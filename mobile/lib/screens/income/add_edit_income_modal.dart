@@ -7,6 +7,7 @@ import '../../providers/category_provider.dart';
 import '../../providers/reports_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../core/utils/date_formatter.dart';
+import '../../core/utils/currency_formatter.dart';
 
 class AddEditIncomeScreen extends StatefulWidget {
   final Income? existingIncome;
@@ -95,7 +96,7 @@ class _AddEditIncomeScreenState extends State<AddEditIncomeScreen> {
       return;
     }
 
-    final doubleAmount = double.tryParse(amountText);
+    final doubleAmount = parseMoneyInput(amountText);
     if (doubleAmount == null || doubleAmount <= 0) {
       _showSnackBar('Please enter a valid positive amount');
       return;

@@ -195,7 +195,7 @@ class _AddEditExpenseModalState extends State<AddEditExpenseModal> {
   int _parsePaiseOrZero(String text) {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return 0;
-    final val = double.tryParse(trimmed);
+    final val = parseMoneyInput(trimmed);
     if (val == null || val <= 0) return 0;
     return Expense.doubleToMinorUnits(val);
   }
@@ -222,7 +222,7 @@ class _AddEditExpenseModalState extends State<AddEditExpenseModal> {
       return;
     }
 
-    final doubleAmount = double.tryParse(amountText);
+    final doubleAmount = parseMoneyInput(amountText);
     if (doubleAmount == null || doubleAmount <= 0) {
       _showSnackBar('Please enter a valid positive amount');
       return;
@@ -348,7 +348,7 @@ class _AddEditExpenseModalState extends State<AddEditExpenseModal> {
     final totalText = _totalValueController.text.trim();
     int? targetTotalPaise;
     if (totalText.isNotEmpty) {
-      final parsedTotal = double.tryParse(totalText);
+      final parsedTotal = parseMoneyInput(totalText);
       if (parsedTotal == null || parsedTotal <= 0) {
         _showSnackBar('Please enter a valid positive Total Value or leave it empty');
         return;
@@ -374,7 +374,7 @@ class _AddEditExpenseModalState extends State<AddEditExpenseModal> {
         return;
       }
 
-      final parsedAmt = double.tryParse(amtText);
+      final parsedAmt = parseMoneyInput(amtText);
       if (parsedAmt == null || parsedAmt <= 0) {
         _showSnackBar('Please enter a valid positive amount for Entry #${i + 1}');
         return;

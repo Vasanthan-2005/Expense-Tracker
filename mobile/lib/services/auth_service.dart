@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import '../core/database/database_helper.dart';
@@ -23,6 +25,10 @@ class AuthResult {
   final String? token;
   final bool queuedOffline;
 
+  /// The device holds data belonging to a different account. The caller should ask
+  /// the user to confirm, then retry with `discardLocalData: true`.
+  final bool requiresLocalDataReset;
+
   const AuthResult({
     required this.success,
     this.message,
@@ -31,8 +37,14 @@ class AuthResult {
     this.name,
     this.token,
     this.queuedOffline = false,
+    this.requiresLocalDataReset = false,
   });
 }
+
+const String _ownerKey = 'auth_owner_user_id';
+const String _otherOwnerMessage =
+    'This device has expense data from a different account. Sign in with that account, '
+    'or erase this device\'s data to continue with this one.';
 
 class AuthService {
   static final AuthService instance = AuthService._internal();
@@ -46,9 +58,64 @@ class AuthService {
     customHttpPost = null;
   }
 
-  /// Simple deterministic salted digest for offline credential fallback
-  /// without adding extra external dependencies.
+  static const int _pbkdf2Iterations = 20000;
+
+  /// Salted PBKDF2-HMAC-SHA256 digest stored locally for offline sign-in.
+  /// Format: `pbkdf2$<iterations>$<saltHex>$<hashHex>`.
   String hashLocalPassword(String email, String password) {
+    final rnd = Random.secure();
+    final salt = List<int>.generate(16, (_) => rnd.nextInt(256));
+    final derived = _pbkdf2(_localSecret(email, password), salt, _pbkdf2Iterations);
+    return 'pbkdf2\$$_pbkdf2Iterations\$${_hex(salt)}\$${_hex(derived)}';
+  }
+
+  /// Checks [password] against a stored local hash (current or legacy format).
+  bool verifyLocalPassword(String email, String password, String storedHash) {
+    final parts = storedHash.split(r'$');
+    if (parts.length == 4 && parts[0] == 'pbkdf2') {
+      final iterations = int.tryParse(parts[1]);
+      if (iterations == null || iterations < 1) return false;
+      final derived = _pbkdf2(_localSecret(email, password), _unhex(parts[2]), iterations);
+      return _constantTimeEquals(_hex(derived), parts[3]);
+    }
+    return _constantTimeEquals(_legacyLocalHash(email, password), storedHash);
+  }
+
+  bool _isLegacyLocalHash(String storedHash) => !storedHash.startsWith(r'pbkdf2$');
+
+  List<int> _localSecret(String email, String password) =>
+      utf8.encode('${email.trim().toLowerCase()}::$password');
+
+  List<int> _pbkdf2(List<int> password, List<int> salt, int iterations) {
+    final hmac = Hmac(sha256, password);
+    var u = hmac.convert([...salt, 0, 0, 0, 1]).bytes;
+    final out = List<int>.from(u);
+    for (var i = 1; i < iterations; i++) {
+      u = hmac.convert(u).bytes;
+      for (var j = 0; j < out.length; j++) {
+        out[j] ^= u[j];
+      }
+    }
+    return out;
+  }
+
+  String _hex(List<int> bytes) => bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+
+  List<int> _unhex(String hex) => [
+        for (var i = 0; i + 1 < hex.length; i += 2) int.parse(hex.substring(i, i + 2), radix: 16),
+      ];
+
+  bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  /// Pre-PBKDF2 format, kept only to verify (and then upgrade) existing installs.
+  String _legacyLocalHash(String email, String password) {
     final input = utf8.encode('${email.trim().toLowerCase()}::$password::et_local_v1');
     var h1 = 0x811c9dc5;
     var h2 = 0x9e3779b9;
@@ -65,6 +132,7 @@ class AuthService {
     required String email,
     required String password,
     String name = '',
+    bool discardLocalData = false,
   }) async {
     final cleanEmail = email.trim().toLowerCase();
     final cleanName = name.trim();
@@ -77,6 +145,9 @@ class AuthService {
         message: 'Password must be at least 6 characters.',
       );
     }
+
+    final blocked = await _guardLocalDataOwner(null, discardLocalData: discardLocalData);
+    if (blocked != null) return blocked;
 
     final db = DatabaseHelper.instance;
     final hasExistingData = await db.hasExistingLocalUserData();
@@ -170,6 +241,7 @@ class AuthService {
     await db.setLocalMetaSetting('auth_pending_sync', 'register');
     await db.setLocalMetaSetting('auth_pending_secret', password);
     await db.setLocalMetaSetting('cloud_initial_sync_done', 'false');
+    await db.setLocalMetaSetting(_ownerKey, provisionalId);
 
     await settingsProvider.setUserSession(
       userId: provisionalId,
@@ -192,6 +264,7 @@ class AuthService {
     required SettingsProvider settingsProvider,
     required String email,
     required String password,
+    bool discardLocalData = false,
   }) async {
     final cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail.contains('@') || password.isEmpty) {
@@ -213,6 +286,9 @@ class AuthService {
         final token = decoded['token'] as String?;
         final userId = user['userId'] as String;
         final userName = (user['name'] as String?) ?? '';
+
+        final blocked = await _guardLocalDataOwner(userId, discardLocalData: discardLocalData);
+        if (blocked != null) return blocked;
 
         await _persistAuthenticatedSession(
           settingsProvider: settingsProvider,
@@ -264,9 +340,12 @@ class AuthService {
 
     if (storedEmail == email &&
         storedHash != null &&
-        storedHash == hashLocalPassword(email, password) &&
+        verifyLocalPassword(email, password, storedHash) &&
         storedId != null &&
         storedId.isNotEmpty) {
+      if (_isLegacyLocalHash(storedHash)) {
+        await db.setLocalMetaSetting('auth_local_pass_hash', hashLocalPassword(email, password));
+      }
       final storedName = (await db.getSettingValue('auth_user_name')) ?? '';
       final storedToken = await db.getSettingValue('auth_token');
       await settingsProvider.setUserSession(
@@ -299,6 +378,7 @@ class AuthService {
     required String currentEmail,
     String? newEmail,
     required String newPassword,
+    bool discardLocalData = false,
   }) async {
     final cleanCurrentEmail = currentEmail.trim().toLowerCase();
     final cleanNewEmail = newEmail?.trim().toLowerCase() ?? '';
@@ -332,6 +412,9 @@ class AuthService {
         final updatedEmail = (user['email'] as String?) ?? cleanCurrentEmail;
         final userId = user['userId'] as String;
         final userName = (user['name'] as String?) ?? '';
+
+        final blocked = await _guardLocalDataOwner(userId, discardLocalData: discardLocalData);
+        if (blocked != null) return blocked;
 
         await _persistAuthenticatedSession(
           settingsProvider: settingsProvider,
@@ -401,6 +484,7 @@ class AuthService {
       final token = decoded['token'] as String? ?? '';
       final userId = user['userId'] as String;
       await db.setLocalMetaSetting('auth_user_id', userId);
+      await db.setLocalMetaSetting(_ownerKey, userId);
       await db.setLocalMetaSetting('auth_token', token);
       await db.setLocalMetaSetting('auth_pending_sync', '');
       await db.setLocalMetaSetting('auth_pending_secret', '');
@@ -408,6 +492,26 @@ class AuthService {
     }
 
     return false;
+  }
+
+  /// Returns a blocking result when the local data belongs to another account and the
+  /// user hasn't agreed to discard it. When switching is allowed, the previous
+  /// account's local data and pending sync queue are erased so they can never be
+  /// uploaded into [userId]'s workspace.
+  Future<AuthResult?> _guardLocalDataOwner(String? userId, {required bool discardLocalData}) async {
+    final db = DatabaseHelper.instance;
+    final owner = (await db.getSettingValue(_ownerKey)) ?? '';
+    if (owner.isEmpty || owner == userId) return null;
+
+    if (!discardLocalData && await db.hasExistingLocalUserData()) {
+      return const AuthResult(
+        success: false,
+        requiresLocalDataReset: true,
+        message: _otherOwnerMessage,
+      );
+    }
+    await db.clearAllData();
+    return null;
   }
 
   String _normalizeBaseUrl(String raw) {
@@ -423,6 +527,7 @@ class AuthService {
     required String localHash,
   }) async {
     final db = DatabaseHelper.instance;
+    await db.setLocalMetaSetting(_ownerKey, userId);
     await db.setLocalMetaSetting('auth_local_pass_hash', localHash);
     await db.setLocalMetaSetting('auth_pending_sync', '');
     await db.setLocalMetaSetting('auth_pending_secret', '');

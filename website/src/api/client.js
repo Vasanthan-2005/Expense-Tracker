@@ -48,19 +48,26 @@ export function setAdminToken(token) {
 }
 
 async function request(path, options = {}) {
+  const { skipAuthRedirect = false, headers: extraHeaders, ...fetchOptions } = options;
   const base = getApiBaseUrl();
   const token = getAdminToken();
-  const res = await fetch(`${base}${path}`, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {}),
-    },
-    ...options,
-  });
+
+  let res;
+  try {
+    res = await fetch(`${base}${path}`, {
+      ...fetchOptions,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(extraHeaders || {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+    });
+  } catch {
+    throw new Error('Cannot reach the Expense Tracker server. Check your connection and try again.');
+  }
 
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && !options.skipAuthRedirect) {
+  if (res.status === 401 && !skipAuthRedirect) {
     setAdminToken(null);
     unauthorizedListener?.();
   }

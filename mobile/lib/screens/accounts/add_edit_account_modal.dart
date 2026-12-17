@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../models/account.dart';
 import '../../providers/account_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../../core/utils/currency_formatter.dart';
 
 class AddEditAccountModal extends StatefulWidget {
   final Account? existingAccount;
@@ -92,7 +93,7 @@ class _AddEditAccountModalState extends State<AddEditAccountModal> {
     }
 
     final balanceText = _openingBalanceController.text.trim();
-    final doubleBalance = balanceText.isEmpty ? 0.0 : double.tryParse(balanceText);
+    final doubleBalance = balanceText.isEmpty ? 0.0 : parseMoneyInput(balanceText);
     if (doubleBalance == null) {
       _showSnackBar('Please enter a valid opening balance');
       return;

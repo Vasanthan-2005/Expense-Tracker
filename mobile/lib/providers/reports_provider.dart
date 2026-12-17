@@ -192,9 +192,26 @@ class ReportsProvider with ChangeNotifier {
       final startDate = activeStartDate;
       final endDate = activeEndDate;
 
-      final durationDays = endDate.difference(startDate).inDays + 1;
-      final prevStartDate = startDate.subtract(Duration(days: durationDays));
-      final prevEndDate = startDate.subtract(const Duration(days: 1));
+      // A full calendar month is compared with the full previous calendar month
+      // (e.g. March vs. all of February); other ranges with the same number of days.
+      // Calendar arithmetic (not Duration) keeps this correct across DST changes.
+      final isWholeMonth = startDate.day == 1 &&
+          endDate.year == startDate.year &&
+          endDate.month == startDate.month &&
+          endDate.day == DateTime(startDate.year, startDate.month + 1, 0).day;
+      final durationDays = DateTime.utc(endDate.year, endDate.month, endDate.day)
+              .difference(DateTime.utc(startDate.year, startDate.month, startDate.day))
+              .inDays +
+          1;
+      final DateTime prevStartDate;
+      final DateTime prevEndDate;
+      if (isWholeMonth) {
+        prevStartDate = DateTime(startDate.year, startDate.month - 1, 1);
+        prevEndDate = DateTime(startDate.year, startDate.month, 0);
+      } else {
+        prevStartDate = DateTime(startDate.year, startDate.month, startDate.day - durationDays);
+        prevEndDate = DateTime(startDate.year, startDate.month, startDate.day - 1);
+      }
 
       final startIso = _formatIso(startDate);
       final endIso = _formatIso(endDate);
@@ -303,9 +320,9 @@ class ReportsProvider with ChangeNotifier {
       }
 
       final List<TrendDataPoint> trends = [];
-      final daysCount = durationDays.clamp(1, 365);
+      final daysCount = durationDays.clamp(1, 366);
       for (int i = 0; i < daysCount; i++) {
-        final date = startDate.add(Duration(days: i));
+        final date = DateTime(startDate.year, startDate.month, startDate.day + i);
         if (date.isAfter(endDate)) break;
         final dateIso = _formatIso(date);
         final total = dailySpendMap[dateIso] ?? 0;

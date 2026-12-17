@@ -471,7 +471,6 @@ class ExportImportService {
     }
 
     final db = DatabaseHelper.instance;
-    await db.cleanupCorruptedImportData();
 
     final categories = await db.getCategories();
     final accounts = await db.getAccounts();

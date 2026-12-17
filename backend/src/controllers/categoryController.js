@@ -1,4 +1,3 @@
-import { env } from '../config/env.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { Account } from '../models/Account.js';
 import { Category } from '../models/Category.js';
@@ -6,9 +5,10 @@ import { Expense } from '../models/Expense.js';
 import { Income } from '../models/Income.js';
 import { normalizeCategoryPayload } from '../services/syncService.js';
 import { allocateNextLocalId, ensureSeededIfEmpty } from '../utils/defaults.js';
+import { optionalInt, parseLocalId } from '../utils/validation.js';
 
 export const listCategories = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = req.targetWorkspaceId;
   await ensureSeededIfEmpty({ Account, Category }, workspaceId);
 
   const filter = { workspaceId };
@@ -24,7 +24,7 @@ export const listCategories = asyncHandler(async (req, res) => {
 });
 
 export const createCategory = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || env.defaultWorkspaceId);
+  const workspaceId = req.targetWorkspaceId;
   const nextId = await allocateNextLocalId(Category, workspaceId);
   const catType = req.body?.type === 'income' ? 'income' : 'expense';
 
@@ -42,15 +42,15 @@ export const createCategory = asyncHandler(async (req, res) => {
   const saved = await Category.findOneAndUpdate(
     { workspaceId, localId: normalized.localId },
     { $set: { ...normalized, workspaceId } },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: 'after' }
   ).lean();
 
   res.status(201).json({ ok: true, data: saved });
 });
 
 export const updateCategory = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
   const existing = await Category.findOne({ workspaceId, localId }).lean();
   if (!existing) {
     return res.status(404).json({ ok: false, error: 'Category not found' });
@@ -64,15 +64,15 @@ export const updateCategory = asyncHandler(async (req, res) => {
   const updated = await Category.findOneAndUpdate(
     { workspaceId, localId },
     { $set: { ...normalized, workspaceId } },
-    { new: true }
+    { returnDocument: 'after' }
   ).lean();
 
   res.json({ ok: true, data: updated });
 });
 
 export const updateCategoryBudget = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.body?.workspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
   const rawBudget = req.body?.monthlyBudget;
   const monthlyBudget =
     rawBudget === null || rawBudget === undefined || rawBudget === '' ? null : Number(rawBudget);
@@ -80,7 +80,7 @@ export const updateCategoryBudget = asyncHandler(async (req, res) => {
   const updated = await Category.findOneAndUpdate(
     { workspaceId, localId },
     { $set: { monthlyBudget, updatedAtMs: Date.now() } },
-    { new: true }
+    { returnDocument: 'after' }
   ).lean();
 
   if (!updated) {
@@ -90,8 +90,8 @@ export const updateCategoryBudget = asyncHandler(async (req, res) => {
 });
 
 export const deleteCategory = asyncHandler(async (req, res) => {
-  const workspaceId = String(req.targetWorkspaceId || req.query?.workspaceId || env.defaultWorkspaceId);
-  const localId = Number(req.params.localId);
+  const workspaceId = req.targetWorkspaceId;
+  const localId = parseLocalId(req.params.localId);
   const target = await Category.findOne({ workspaceId, localId }).lean();
   if (!target) {
     return res.status(404).json({ ok: false, error: 'Category not found' });
@@ -102,7 +102,7 @@ export const deleteCategory = asyncHandler(async (req, res) => {
     return res.status(400).json({ ok: false, error: `Cannot delete last remaining ${target.type} category` });
   }
 
-  const fallbackId = req.query.fallbackCategoryId ? Number(req.query.fallbackCategoryId) : null;
+  const fallbackId = optionalInt(req.query.fallbackCategoryId) ?? null;
   let resolvedFallback = fallbackId;
   if (!resolvedFallback || resolvedFallback === localId) {
     const other = await Category.findOne({

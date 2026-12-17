@@ -13,10 +13,12 @@ import {
   getMonthDateBounds,
 } from '../services/analyticsService.js';
 import {
+  ADMIN_TOKEN_TTL_SECONDS,
   hashPassword,
-  signToken,
+  signAdminToken,
   verifyMasterCredentials,
 } from '../utils/auth.js';
+import { isValidEmail, optionalMonth, optionalYear, validatePassword } from '../utils/validation.js';
 
 export const adminLogin = asyncHandler(async (req, res) => {
   const id = String(req.body?.id ?? req.body?.email ?? '');
@@ -30,14 +32,10 @@ export const adminLogin = asyncHandler(async (req, res) => {
     return res.status(401).json({ ok: false, error: 'Invalid Master ID or Password.' });
   }
 
-  const token = signToken(
-    { role: 'admin', adminId: env.masterAdminId },
-    { expiresInSeconds: 60 * 60 * 24 }
-  );
-
   res.json({
     ok: true,
-    token,
+    token: signAdminToken(),
+    expiresInSeconds: ADMIN_TOKEN_TTL_SECONDS,
     admin: {
       id: env.masterAdminId,
       role: 'admin',
@@ -172,19 +170,23 @@ export function buildUserStatisticsSummaries({
 }
 
 export const listUsersWithStats = asyncHandler(async (req, res) => {
-  const year = req.query.year ? Number(req.query.year) : undefined;
-  const month = req.query.month ? Number(req.query.month) : undefined;
+  const year = optionalYear(req.query.year);
+  const month = optionalMonth(req.query.month);
 
+  // Project only the fields the statistics need to keep memory use bounded.
+  const txnFields = 'workspaceId accountId amount date -_id';
   const [users, accounts, categories, expenses, incomes, transfers, settings, syncStates] =
     await Promise.all([
-      User.find({}).sort({ createdAt: -1 }).lean(),
-      Account.find({}).lean(),
-      Category.find({}).lean(),
-      Expense.find({}).lean(),
-      Income.find({}).lean(),
-      Transfer.find({}).lean(),
-      Setting.find({}).lean(),
-      SyncState.find({}).lean(),
+      User.find({}).select('-passwordHash').sort({ createdAt: -1 }).lean(),
+      Account.find({}).select('workspaceId localId openingBalance isCreditCard balanceMode -_id').lean(),
+      Category.find({}).select('workspaceId -_id').lean(),
+      Expense.find({}).select(txnFields).lean(),
+      Income.find({}).select(txnFields).lean(),
+      Transfer.find({}).select('workspaceId fromAccountId toAccountId amount date -_id').lean(),
+      Setting.find({ key: { $in: ['currency_symbol', 'overall_monthly_budget'] } })
+        .select('workspaceId key value -_id')
+        .lean(),
+      SyncState.find({}).select('workspaceId lastPushAt totalItemsProcessed -_id').lean(),
     ]);
 
   const result = buildUserStatisticsSummaries({
@@ -208,11 +210,15 @@ export const resetUserCredentialsByAdmin = asyncHandler(async (req, res) => {
   const newPassword = String(req.body?.newPassword || '');
   const newEmailRaw = String(req.body?.newEmail || '').trim().toLowerCase();
 
-  if (newPassword.length < 6) {
-    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+  const passwordError = validatePassword(newPassword);
+  if (passwordError) {
+    return res.status(400).json({ ok: false, error: passwordError });
+  }
+  if (newEmailRaw && !isValidEmail(newEmailRaw)) {
+    return res.status(400).json({ ok: false, error: 'New email format is invalid.' });
   }
 
-  const user = await User.findOne({ userId });
+  const user = await User.findOne({ userId: String(userId) });
   if (!user) {
     return res.status(404).json({ ok: false, error: 'User not found.' });
   }
@@ -225,7 +231,8 @@ export const resetUserCredentialsByAdmin = asyncHandler(async (req, res) => {
     user.email = newEmailRaw;
   }
 
-  user.passwordHash = hashPassword(newPassword);
+  user.passwordHash = await hashPassword(newPassword);
+  user.tokenVersion = (user.tokenVersion || 0) + 1; // sign the user out everywhere
   await user.save();
 
   res.json({
@@ -237,11 +244,13 @@ export const resetUserCredentialsByAdmin = asyncHandler(async (req, res) => {
 
 export const deleteUserByAdmin = asyncHandler(async (req, res) => {
   const { userId } = req.params;
-  const user = await User.findOne({ userId }).lean();
+  const user = await User.findOne({ userId: String(userId) }).lean();
   if (!user) {
     return res.status(404).json({ ok: false, error: 'User not found.' });
   }
 
+  // Delete the user first so their tokens stop working before data removal starts.
+  await User.deleteOne({ userId });
   await Promise.all([
     Expense.deleteMany({ workspaceId: userId }),
     Income.deleteMany({ workspaceId: userId }),
@@ -250,7 +259,6 @@ export const deleteUserByAdmin = asyncHandler(async (req, res) => {
     Category.deleteMany({ workspaceId: userId }),
     Setting.deleteMany({ workspaceId: userId }),
     SyncState.deleteMany({ workspaceId: userId }),
-    User.deleteOne({ userId }),
   ]);
 
   res.json({ ok: true, deletedUserId: userId });
