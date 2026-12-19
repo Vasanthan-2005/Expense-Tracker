@@ -15,6 +15,7 @@ import {
 } from '../controllers/adminController.js';
 import { syncBatch, syncSnapshot, getSyncStatus } from '../controllers/syncController.js';
 import { getDashboard } from '../controllers/dashboardController.js';
+import { syncV2Inventory, syncV2Pull, syncV2Push } from '../controllers/syncV2Controller.js';
 import {
   listExpenses,
   createExpenses,
@@ -110,6 +111,11 @@ export function createApiRouter() {
   router.post('/sync/batch', requireAuth, syncBatch);
   router.post('/sync/snapshot', requireAuth, syncSnapshot);
   router.get('/sync/status', requireAuth, getSyncStatus);
+
+  // Sync protocol v2: UUID records, idempotent mutations, versions, tombstones, pull.
+  router.post('/sync/v2/push', requireAuth, syncV2Push);
+  router.get('/sync/v2/pull', requireAuth, syncV2Pull);
+  router.get('/sync/v2/inventory', requireAuth, syncV2Inventory);
 
   // Dashboard & analytics
   router.get('/dashboard', requireAuth, getDashboard);
