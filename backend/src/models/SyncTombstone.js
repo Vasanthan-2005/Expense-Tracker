@@ -10,6 +10,8 @@ const syncTombstoneSchema = new mongoose.Schema(
     version: { type: Number, default: 1 },
     deletedAt: { type: Date, required: true },
     syncUpdatedAt: { type: Date, required: true },
+    // Full copy of the deleted record, so any deletion can be recovered.
+    snapshot: { type: mongoose.Schema.Types.Mixed, default: null },
   },
   { collection: 'sync_tombstones' },
 );
