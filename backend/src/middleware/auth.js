@@ -2,6 +2,10 @@ import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { User } from '../models/User.js';
 import { isAdminTokenCurrent, verifyToken } from '../utils/auth.js';
+import { createMyverseIdVerifier } from '../utils/myverseId.js';
+
+// Optional single sign-on with MYVERSE ID (public key only; unset = unchanged behaviour).
+const verifyMyverseId = createMyverseIdVerifier(process.env.MYVERSE_ID_PUBLIC_KEY || '', 'expense');
 import { asyncHandler } from './errorHandler.js';
 
 export function extractBearerToken(req) {
@@ -35,7 +39,19 @@ export function requireDatabase(_req, res, next) {
 }
 
 export const requireAuth = asyncHandler(async (req, res, next) => {
-  const decoded = verifyToken(extractBearerToken(req));
+  const token = extractBearerToken(req);
+  const decoded = verifyToken(token);
+  if (!decoded && verifyMyverseId) {
+    const id = verifyMyverseId(token);
+    if (id) {
+      // Maps strictly to the Expense Tracker account this MYVERSE ID was linked to.
+      const user = await User.findOne({ userId: id.linkedUserId }).select('userId email').lean();
+      if (!user) return res.status(401).json({ ok: false, error: 'Linked account not found. Please log in.' });
+      req.auth = { role: 'user', userId: user.userId, email: user.email, viaMyverseId: true };
+      req.targetWorkspaceId = user.userId;
+      return next();
+    }
+  }
   if (!decoded) {
     return res.status(401).json({ ok: false, error: 'Authentication required. Please log in.' });
   }
