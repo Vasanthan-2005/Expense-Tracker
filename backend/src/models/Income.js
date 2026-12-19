@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { syncTracking } from '../sync/syncTracking.js';
 
 const incomeSchema = new mongoose.Schema(
   {
@@ -21,5 +22,7 @@ const incomeSchema = new mongoose.Schema(
 
 incomeSchema.index({ workspaceId: 1, localId: 1 }, { unique: true });
 incomeSchema.index({ workspaceId: 1, date: -1, time: -1 });
+
+incomeSchema.plugin(syncTracking, { entity: 'income' });
 
 export const Income = mongoose.model('Income', incomeSchema);

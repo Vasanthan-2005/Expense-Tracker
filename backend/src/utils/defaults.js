@@ -1,3 +1,5 @@
+import { nextLocalId } from '../models/SyncCounter.js';
+import { defaultUid } from '../sync/uids.js';
 export const DEFAULT_EXPENSE_CATEGORIES = [
   { localId: 1, name: 'Petrol', iconCode: 0xe37c, colorValue: 0xffff9800, isDefault: true, sortOrder: 0, type: 'expense' },
   { localId: 2, name: 'Groceries', iconCode: 0xe59c, colorValue: 0xff4caf50, isDefault: true, sortOrder: 1, type: 'expense' },
@@ -24,12 +26,14 @@ export const DEFAULT_ACCOUNTS = [
   { localId: 4, name: 'Credit Card', openingBalance: 0, iconCode: 0xe19f, colorValue: 0xfff59e0b, isDefault: false, balanceMode: 'overall', isCreditCard: true },
 ];
 
+/**
+ * Server-side id for records created through the REST API (admin website).
+ * Uses the shared per-workspace counter starting at 1,000,000, so these ids can
+ * never collide with the autoincrement ids phones assign (previously max+1,
+ * which a phone could later overwrite).
+ */
 export async function allocateNextLocalId(Model, workspaceId = 'default') {
-  const latest = await Model.findOne({ workspaceId })
-    .sort({ localId: -1 })
-    .select('localId')
-    .lean();
-  return latest && typeof latest.localId === 'number' ? latest.localId + 1 : 1;
+  return nextLocalId(Model, Model.modelName.toLowerCase(), workspaceId);
 }
 
 export async function ensureSeededIfEmpty(
@@ -50,6 +54,7 @@ export async function ensureSeededIfEmpty(
           update: {
             $setOnInsert: {
               ...acc,
+              uid: defaultUid('account', acc.localId),
               workspaceId,
               createdAtMs: now,
               updatedAtMs: now,
@@ -71,6 +76,7 @@ export async function ensureSeededIfEmpty(
           update: {
             $setOnInsert: {
               ...cat,
+              uid: defaultUid('category', cat.localId),
               workspaceId,
               createdAtMs: now,
               updatedAtMs: now,

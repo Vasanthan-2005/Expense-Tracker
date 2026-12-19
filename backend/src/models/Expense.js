@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { syncTracking } from '../sync/syncTracking.js';
 
 const expenseSchema = new mongoose.Schema(
   {
@@ -21,5 +22,7 @@ const expenseSchema = new mongoose.Schema(
 
 expenseSchema.index({ workspaceId: 1, localId: 1 }, { unique: true });
 expenseSchema.index({ workspaceId: 1, date: -1, time: -1 });
+
+expenseSchema.plugin(syncTracking, { entity: 'expense' });
 
 export const Expense = mongoose.model('Expense', expenseSchema);

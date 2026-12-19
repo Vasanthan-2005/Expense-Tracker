@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { syncTracking } from '../sync/syncTracking.js';
 
 const settingSchema = new mongoose.Schema(
   {
@@ -14,5 +15,7 @@ const settingSchema = new mongoose.Schema(
 );
 
 settingSchema.index({ workspaceId: 1, key: 1 }, { unique: true });
+
+settingSchema.plugin(syncTracking, { entity: 'setting', keyField: 'key' });
 
 export const Setting = mongoose.model('Setting', settingSchema);

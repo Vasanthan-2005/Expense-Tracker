@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { syncTracking } from '../sync/syncTracking.js';
 
 const transferSchema = new mongoose.Schema(
   {
@@ -21,5 +22,7 @@ const transferSchema = new mongoose.Schema(
 
 transferSchema.index({ workspaceId: 1, localId: 1 }, { unique: true });
 transferSchema.index({ workspaceId: 1, date: -1, time: -1 });
+
+transferSchema.plugin(syncTracking, { entity: 'transfer' });
 
 export const Transfer = mongoose.model('Transfer', transferSchema);

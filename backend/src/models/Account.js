@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { syncTracking } from '../sync/syncTracking.js';
 
 const accountSchema = new mongoose.Schema(
   {
@@ -26,5 +27,7 @@ const accountSchema = new mongoose.Schema(
 );
 
 accountSchema.index({ workspaceId: 1, localId: 1 }, { unique: true });
+
+accountSchema.plugin(syncTracking, { entity: 'account' });
 
 export const Account = mongoose.model('Account', accountSchema);
