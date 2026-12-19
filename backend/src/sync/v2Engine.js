@@ -324,9 +324,10 @@ async function decide(workspaceId, m) {
     let current = await def.Model.findOne(filter).lean();
     const tomb = def.keyed ? null : await SyncTombstone.findOne({ workspaceId, entity: m.entity, uid: m.uid }).lean();
 
-    // First v2 push of a record this phone created through the older v1 sync:
-    // adopt it (keep its server localId) instead of creating a duplicate.
-    if (!current && !tomb && m.op === 'upsert' && !def.keyed && Number.isInteger(data.legacy_local_id)) {
+    // First v2 push (or a delete queued under v1) of a record this phone created
+    // through the older v1 sync: adopt it (keep its server localId) instead of
+    // creating a duplicate, or delete the right legacy row.
+    if (!current && !tomb && !def.keyed && Number.isInteger(data.legacy_local_id)) {
       current = await def.Model.findOne({ workspaceId, localId: data.legacy_local_id, lastMutationId: { $exists: false } }).lean();
     }
 

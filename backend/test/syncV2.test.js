@@ -184,6 +184,10 @@ describe('sync protocol v2', () => {
     await call('DELETE', `/expenses/${created.body.data.localId}`, t);
     const delta2 = await pullAll(t, delta.cursor);
     assert.ok(delta2.changes.some((x) => x.deleted && x.uid === created.body.data.uid), 'REST delete produced a tombstone');
+    const { SyncTombstone } = await import('../src/models/SyncTombstone.js');
+    const tomb = await SyncTombstone.findOne({ uid: created.body.data.uid }).lean();
+    assert.equal(tomb.snapshot.note, 'web', 'the deleted record is recoverable from its tombstone');
+    assert.equal(tomb.snapshot.amount, 700);
   });
 
   test('first v2 push adopts this phone\'s v1 records and default categories instead of duplicating', async () => {
@@ -207,6 +211,16 @@ describe('sync protocol v2', () => {
     const cats = (await call('GET', '/categories', t)).body.data;
     assert.equal(cats.filter((x) => x.localId === 1).length, 1);
     assert.equal(cats.find((x) => x.localId === 1).name, 'Fuel (renamed)', 'customised default survives');
+  });
+
+  test('a delete queued under v1 removes the legacy row via legacy_local_id', async () => {
+    const t = await user('v2-legacy-delete@example.com');
+    await call('POST', '/sync/batch', t, {
+      items: [{ queueId: 1, entityType: 'expense', entityKey: '9', operation: 'upsert', payload: { id: 9, amount: 500, category_id: 1, account_id: 2, note: 'old', date: '2026-12-18', time: '09:00', created_at: NOW, updated_at: NOW } }],
+    });
+    const r = await push(t, [{ mutationId: uuid(), entity: 'expense', uid: uuid(), op: 'delete', baseVersion: 0, clientUpdatedAtMs: NOW + 1, data: { legacy_local_id: 9 } }]);
+    assert.equal(r.body.results[0].status, 'applied');
+    assert.equal((await call('GET', '/expenses', t)).body.data.length, 0);
   });
 
   test('users are isolated in push, pull and inventory', async () => {

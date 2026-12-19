@@ -101,10 +101,8 @@ export function syncTracking(schema, { entity, keyField = null } = {}) {
 
   // Tombstones: capture what is about to be deleted, record it after success.
   schema.pre(['deleteOne', 'deleteMany', 'findOneAndDelete'], { query: true, document: false }, async function () {
-    const docs = await this.model
-      .find(this.getFilter())
-      .select({ workspaceId: 1, uid: 1, localId: 1, key: 1, version: 1 })
-      .lean();
+    // Full documents: the tombstone keeps a snapshot so a deletion is recoverable.
+    const docs = await this.model.find(this.getFilter()).lean();
     this._myverseDeleted = docs;
   });
   schema.post(['deleteOne', 'deleteMany', 'findOneAndDelete'], { query: true, document: false }, async function () {
@@ -121,6 +119,7 @@ export function syncTracking(schema, { entity, keyField = null } = {}) {
               $set: {
                 localId: d.localId ?? null,
                 version: (d.version || 0) + 1,
+                snapshot: d,
                 deletedAt: now,
                 syncUpdatedAt: now,
               },
