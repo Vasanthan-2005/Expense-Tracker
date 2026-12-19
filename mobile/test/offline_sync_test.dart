@@ -1,12 +1,16 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite/sqflite.dart' show Sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:expense_tracker/core/database/database_helper.dart';
 import 'package:expense_tracker/models/expense.dart';
+import 'package:expense_tracker/providers/settings_provider.dart';
 import 'package:expense_tracker/services/sync_service.dart';
+import 'package:expense_tracker/sync/sync_ids.dart';
+
+import 'support/fake_v2_server.dart';
 
 void main() {
   setUpAll(() {
@@ -15,190 +19,84 @@ void main() {
     databaseFactory = databaseFactoryFfi;
   });
 
-  group('Offline-First Background Sync Tests', () {
+  group('Offline-first sync (v2)', () {
     final dbHelper = DatabaseHelper.instance;
 
     setUp(() async {
       SyncService.instance.resetForTesting();
       await dbHelper.clearAllData();
-      await dbHelper.syncDefaultCategories();
+      final provider = SettingsProvider();
+      await provider.loadSettings();
+      await provider.setUserSession(userId: 'usr_sync', email: 'sync@test.com', token: 'tok_sync');
     });
 
-    tearDown(() {
-      SyncService.instance.resetForTesting();
-    });
+    tearDown(() => SyncService.instance.resetForTesting());
 
-    test('1. Local CRUD saves immediately offline and coalesces sync_queue entries', () async {
+    Future<int> addExpense(int amount, String note) async {
       final now = DateTime.now();
       final accounts = await dbHelper.getAccounts();
       final categories = await dbHelper.getCategories(type: 'expense');
-
-      // Insert single expense offline
-      final expId = await dbHelper.insertExpense(Expense(
-        amountMinorUnits: 15000,
+      return dbHelper.insertExpense(Expense(
+        amountMinorUnits: amount,
         categoryId: categories.first.id!,
         accountId: accounts.first.id!,
-        note: 'Offline lunch',
+        note: note,
         date: now,
         timeString: '12:30',
         createdAt: now,
         updatedAt: now,
       ));
+    }
 
-      // Update the same expense offline twice -> coalesces into one upsert row
-      await dbHelper.updateExpense(Expense(
-        id: expId,
-        amountMinorUnits: 22500,
-        categoryId: categories.first.id!,
-        accountId: accounts.first.id!,
-        note: 'Updated lunch',
-        date: now,
-        timeString: '12:30',
-        createdAt: now,
-        updatedAt: now.add(const Duration(seconds: 10)),
-      ));
-
-      final pendingItems = await dbHelper.getPendingSyncItems(limit: 50);
-      final expenseQueueRows = pendingItems
-          .where((row) => row['entity_type'] == 'expense' && row['entity_key'] == expId.toString())
-          .toList();
-
-      expect(expenseQueueRows.length, equals(1));
-      expect(expenseQueueRows.first['operation'], equals('upsert'));
-      final payload = jsonDecode(expenseQueueRows.first['payload'] as String) as Map<String, dynamic>;
-      expect(payload['amount'], equals(22500));
-      expect(payload['note'], equals('Updated lunch'));
-
-      // Local SQLite data is readable immediately offline
-      final expenses = await dbHelper.getExpenses();
-      expect(expenses.single.amountMinorUnits, equals(22500));
+    test('1. every local write is captured in the outbox immediately, with a stable UID', () async {
+      final id = await addExpense(15000, 'Offline lunch');
+      final db = await dbHelper.database;
+      final row = (await db.query('expenses', where: 'id = ?', whereArgs: [id])).first;
+      expect(isUuid(row['uid'] as String?), isTrue);
+      final changes = await db.query('sync_changes', where: 'uid = ?', whereArgs: [row['uid']]);
+      expect(changes, hasLength(1));
+      expect(isUuid(changes.single['mutation_id'] as String?), isTrue);
+      expect(await dbHelper.getPendingSyncCount(), 1);
     });
 
-    test('2. SyncService pushes initial snapshot and drains batch queue slowly in background', () async {
+    test('2. several edits push as one mutation with the latest values, then the outbox empties', () async {
+      final id = await addExpense(15000, 'Offline lunch');
       final now = DateTime.now();
       final accounts = await dbHelper.getAccounts();
       final categories = await dbHelper.getCategories(type: 'expense');
-
-      await dbHelper.insertExpenses([
-        Expense(
-          amountMinorUnits: 5000,
-          categoryId: categories[0].id!,
-          accountId: accounts.first.id!,
-          note: 'Coffee',
-          date: now,
-          timeString: '09:00',
-          createdAt: now,
-          updatedAt: now,
-        ),
-        Expense(
-          amountMinorUnits: 12000,
-          categoryId: categories[1].id!,
-          accountId: accounts.first.id!,
-          note: 'Bus pass',
-          date: now,
-          timeString: '09:30',
-          createdAt: now,
-          updatedAt: now,
-        ),
-      ]);
-
-      await dbHelper.setLocalMetaSetting('auth_user_id', 'usr_test_1');
-      await dbHelper.setLocalMetaSetting('auth_email', 'test@example.com');
-      await dbHelper.setLocalMetaSetting('auth_token', 'test_token_123');
-
-      final postedEndpoints = <String>[];
-      final syncedExpenseIds = <int>[];
-
+      for (final amount in [20000, 22500]) {
+        await dbHelper.updateExpense(Expense(
+          id: id, amountMinorUnits: amount, categoryId: categories.first.id!, accountId: accounts.first.id!,
+          note: 'Updated lunch', date: now, timeString: '12:30', createdAt: now, updatedAt: now,
+        ));
+      }
+      final server = FakeV2Server();
       SyncService.instance.allowInTests = true;
-      SyncService.instance.customHttpPost = (uri, headers, body) async {
-        postedEndpoints.add(uri.path);
-        final decoded = jsonDecode(body) as Map<String, dynamic>;
-        if (uri.path.endsWith('/api/sync/snapshot')) {
-          final expenses = decoded['expenses'] as List<dynamic>? ?? const [];
-          for (final item in expenses) {
-            syncedExpenseIds.add(((item as Map)['id'] as num).toInt());
-          }
-          return (statusCode: 200, body: jsonEncode({'ok': true}));
-        }
-        if (uri.path.endsWith('/api/sync/batch')) {
-          final items = decoded['items'] as List<dynamic>? ?? const [];
-          final processedQueueIds = items.map((e) => (e as Map)['queueId']).toList();
-          return (
-            statusCode: 200,
-            body: jsonEncode({
-              'ok': true,
-              'processedQueueIds': processedQueueIds,
-              'failed': <dynamic>[],
-            }),
-          );
-        }
-        return (statusCode: 404, body: '{}');
-      };
-
-      final ok = await SyncService.instance.flushPending(ignoreBackoff: true);
-      expect(ok, isTrue);
-      expect(postedEndpoints, contains('/api/sync/snapshot'));
-      expect(postedEndpoints, contains('/api/sync/batch'));
-      expect(syncedExpenseIds.length, equals(2));
-      expect(await dbHelper.getPendingSyncCount(), equals(0));
-      expect(await dbHelper.getSettingValue('cloud_initial_sync_done'), equals('true'));
+      SyncService.instance.customHttp = server.handle;
+      expect(await SyncService.instance.flushPending(ignoreBackoff: true), isTrue);
+      final pushed = server.pushed('expense').toList();
+      expect(pushed, hasLength(1));
+      expect((pushed.single['data'] as Map)['amount'], 22500);
+      expect(server.authHeaders.toSet(), {'Bearer tok_sync'});
+      expect(await dbHelper.getPendingSyncCount(), 0);
     });
 
-    test('3. SyncService preserves offline queue on network failure and recovers later', () async {
-      await dbHelper.setLocalMetaSetting('auth_user_id', 'usr_test_1');
-      await dbHelper.setLocalMetaSetting('auth_email', 'test@example.com');
-      await dbHelper.setLocalMetaSetting('auth_token', 'test_token_123');
-      await dbHelper.setLocalMetaSetting('cloud_initial_sync_done', 'true');
-      await dbHelper.markSyncItemsProcessed(
-        (await dbHelper.getPendingSyncItems(limit: 100)).map((r) => r['id'] as int).toList(),
-      );
-
-      final now = DateTime.now();
-      final accounts = await dbHelper.getAccounts();
-      final categories = await dbHelper.getCategories(type: 'expense');
-
-      await dbHelper.insertExpense(Expense(
-        amountMinorUnits: 9900,
-        categoryId: categories.first.id!,
-        accountId: accounts.first.id!,
-        note: 'Offline train ticket',
-        date: now,
-        timeString: '18:00',
-        createdAt: now,
-        updatedAt: now,
-      ));
-
-      bool isServerOnline = false;
+    test('3. a network failure keeps every change queued (never abandoned) and recovers later', () async {
+      await addExpense(9900, 'Offline coffee');
       SyncService.instance.allowInTests = true;
-      SyncService.instance.customHttpPost = (uri, headers, body) async {
-        if (!isServerOnline) {
-          throw const SocketException('No internet connection');
-        }
-        final decoded = jsonDecode(body) as Map<String, dynamic>;
-        final items = decoded['items'] as List<dynamic>? ?? const [];
-        return (
-          statusCode: 200,
-          body: jsonEncode({
-            'ok': true,
-            'processedQueueIds': items.map((e) => (e as Map)['queueId']).toList(),
-            'failed': <dynamic>[],
-          }),
-        );
-      };
+      SyncService.instance.customHttp = (m, u, h, b) async => throw const SocketException('no network');
+      for (var i = 0; i < 40; i++) {
+        expect(await SyncService.instance.flushPending(ignoreBackoff: true), isFalse);
+      }
+      final db = await dbHelper.database;
+      expect(Sqflite.firstIntValue(await db.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE status = 'quarantined'")), 0);
+      expect(await dbHelper.getPendingSyncCount(), greaterThan(0));
 
-      // Attempt while offline -> fails gracefully, local expense and queue stay intact
-      final offlineAttempt = await SyncService.instance.flushPending(ignoreBackoff: true);
-      expect(offlineAttempt, isFalse);
-      expect((await dbHelper.getExpenses()).length, equals(1));
-      expect(await dbHelper.getPendingSyncCount(), equals(1));
-      expect(SyncService.instance.lastError, isNotNull);
-
-      // Network recovers -> queue drains cleanly
-      isServerOnline = true;
-      final onlineAttempt = await SyncService.instance.flushPending(ignoreBackoff: true);
-      expect(onlineAttempt, isTrue);
-      expect(await dbHelper.getPendingSyncCount(), equals(0));
-      expect(SyncService.instance.lastError, isNull);
+      final server = FakeV2Server();
+      SyncService.instance.customHttp = server.handle;
+      expect(await SyncService.instance.flushPending(ignoreBackoff: true), isTrue);
+      expect(server.pushed('expense').map((m) => (m['data'] as Map)['note']), contains('Offline coffee'));
+      expect(await dbHelper.getPendingSyncCount(), 0);
     });
   });
 }

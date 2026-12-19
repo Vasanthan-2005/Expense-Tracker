@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite/sqflite.dart' show Sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:expense_tracker/core/database/database_helper.dart';
@@ -10,6 +11,8 @@ import 'package:expense_tracker/models/expense.dart';
 import 'package:expense_tracker/providers/settings_provider.dart';
 import 'package:expense_tracker/services/auth_service.dart';
 import 'package:expense_tracker/services/sync_service.dart';
+
+import 'support/fake_v2_server.dart';
 
 ({int statusCode, String body}) _authOk(String userId, String email, String token) => (
       statusCode: 200,
@@ -72,17 +75,16 @@ void main() {
 
     final gate = Completer<void>();
     final pushedAmounts = <int>[];
+    final server = FakeV2Server();
     SyncService.instance.allowInTests = true;
-    SyncService.instance.customHttpPost = (uri, headers, body) async {
-      final items = (jsonDecode(body)['items'] as List).cast<Map<String, dynamic>>();
-      for (final item in items) {
-        if (item['entityType'] == 'expense') pushedAmounts.add(item['payload']['amount'] as int);
+    SyncService.instance.customHttp = (method, uri, headers, body) async {
+      if (method == 'POST') {
+        for (final m in (jsonDecode(body!)['mutations'] as List).cast<Map<String, dynamic>>()) {
+          if (m['entity'] == 'expense') pushedAmounts.add(m['data']['amount'] as int);
+        }
+        if (!gate.isCompleted) await gate.future; // hold the first push "in flight"
       }
-      if (!gate.isCompleted) await gate.future; // hold the first batch "in flight"
-      return (
-        statusCode: 200,
-        body: jsonEncode({'ok': true, 'processedQueueIds': items.map((i) => i['queueId']).toList(), 'failed': []}),
-      );
+      return server.handle(method, uri, headers, body);
     };
 
     final firstFlush = SyncService.instance.flushPending(ignoreBackoff: true);
@@ -107,12 +109,11 @@ void main() {
     gate.complete();
     await firstFlush;
 
-    final remaining = await db.getPendingSyncItems(limit: 50);
-    expect(remaining.where((r) => r['entity_type'] == 'expense'), hasLength(1),
-        reason: 'the corrected expense must still be queued');
-
+    // v2 pushes the edit made during the in-flight request in the same cycle;
+    // either way it must reach the server after the original, and nothing stays behind.
     await SyncService.instance.flushPending(ignoreBackoff: true);
-    expect(pushedAmounts.last, 2500);
+    expect(pushedAmounts.first, 1000);
+    expect(pushedAmounts.last, 2500, reason: 'the correction made mid-push was not lost');
     expect(await db.getPendingSyncCount(), 0);
   });
 
@@ -129,14 +130,16 @@ void main() {
     await db.setDefaultAccount(id);
     await db.setAccountBalanceMode(id, 'monthly');
 
-    final rows = (await db.getPendingSyncItems(limit: 50))
-        .where((r) => r['entity_type'] == 'account' && r['entity_key'] == '$id')
-        .toList();
-    expect(rows, hasLength(1));
-    expect(rows.single['operation'], 'upsert');
-    final payload = jsonDecode(rows.single['payload'] as String) as Map<String, dynamic>;
-    expect(payload['name'], 'HDFC Regalia');
-    expect(payload['is_default'], 1);
+    await _signedIn('usr_partial', 'tok_partial');
+    final server = FakeV2Server();
+    SyncService.instance.allowInTests = true;
+    SyncService.instance.customHttp = server.handle;
+    expect(await SyncService.instance.flushPending(ignoreBackoff: true), isTrue);
+    final rows = server.pushed('account').where((m) => (m['data'] as Map)['name'] == 'HDFC Regalia').toList();
+    expect(rows, hasLength(1), reason: 'create + partial changes arrive as one full record');
+    expect(rows.single['op'], 'upsert');
+    final payload = rows.single['data'] as Map;
+    expect(payload['is_default'], isTrue);
     expect(payload['balance_mode'], 'monthly');
   });
 
@@ -180,7 +183,7 @@ void main() {
 
     var calls = 0;
     SyncService.instance.allowInTests = true;
-    SyncService.instance.customHttpPost = (uri, headers, body) async {
+    SyncService.instance.customHttp = (method, uri, headers, body) async {
       calls++;
       return (statusCode: 401, body: jsonEncode({'ok': false, 'code': 'SESSION_REVOKED'}));
     };
@@ -219,8 +222,10 @@ void main() {
     expect(allowed.success, isTrue);
     final expenses = await db.getExpenses();
     expect(expenses.where((e) => e.note == 'alice private'), isEmpty);
-    final queued = await db.getPendingSyncItems(limit: 100);
-    expect(queued.where((r) => (r['payload'] as String? ?? '').contains('alice private')), isEmpty);
+    // The wipe was local-only: nothing of Alice's is queued to reach Bob's account.
+    final raw = await db.database;
+    expect(Sqflite.firstIntValue(await raw.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE op = 'delete'")), 0);
+    expect(Sqflite.firstIntValue(await raw.rawQuery("SELECT COUNT(*) FROM expenses WHERE note = 'alice private'")), 0);
   });
 
   test('the same user signing back in keeps their local data', () async {
@@ -239,16 +244,17 @@ void main() {
     expect(await db.hasExistingLocalUserData(), isTrue);
   });
 
-  test('in-app Clear All Data keeps the session and clears the server before re-seeding', () async {
+  test('in-app Clear All Data keeps the session and syncs the deletions (recoverable on the server)', () async {
     await _signedIn('usr_dave', 'tok_dave');
-    await _addExpense(100);
+    final id = await _addExpense(100);
+    final raw = await db.database;
+    final uid = (await raw.query('expenses', where: 'id = ?', whereArgs: [id])).first['uid'];
     await db.clearAllData(keepSession: true);
 
     expect(await db.getSettingValue('auth_user_id'), 'usr_dave');
     expect(await db.getSettingValue('auth_token'), 'tok_dave');
-    final queue = await db.getPendingSyncItems(limit: 100);
-    expect(queue.first['operation'], 'clear_all');
-    expect(queue.skip(1).every((r) => r['operation'] == 'upsert'), isTrue);
+    final deletes = await raw.query('sync_changes', where: "op = 'delete' AND uid = ?", whereArgs: [uid]);
+    expect(deletes, isNotEmpty, reason: 'the user chose to clear: the deletion is synced, not silently skipped');
     expect((await db.getCategories(type: 'income')), isNotEmpty);
   });
 

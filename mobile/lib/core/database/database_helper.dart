@@ -13,6 +13,8 @@ import '../../models/account.dart';
 import '../../models/income.dart';
 import '../../models/transfer.dart';
 import '../../models/app_settings.dart';
+import '../../sync/sync_ids.dart';
+import '../../sync/sync_v2_schema.dart';
 
 class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._internal();
@@ -36,9 +38,19 @@ class DatabaseHelper {
     'auth_pending_secret',
     'auth_owner_user_id',
     _accountsBackfillKey,
+    'sync_v2_cursor',
+    'sync_v2_bootstrapped',
+    'sync_v1_pending_clear_all',
+    'sync_last_success_at',
   };
 
   DatabaseHelper._internal();
+
+  static const bool _syncV2Enabled = true;
+
+  /// Tests only: use a real file (to exercise upgrades and app restarts).
+  @visibleForTesting
+  static String? testDatabasePath;
 
   Future<void> closeDatabase() async {
     if (_database != null && _database!.isOpen) {
@@ -69,23 +81,32 @@ class DatabaseHelper {
     }
 
     String dbPath;
-    if (kIsWeb) {
+    if (testDatabasePath != null) {
+      dbPath = testDatabasePath!;
+    } else if (kIsWeb) {
       dbPath = 'expense_tracker.db';
     } else {
       try {
         final documentsDirectory = await getApplicationDocumentsDirectory();
         dbPath = p.join(documentsDirectory.path, 'expense_tracker.db');
-      } catch (_) {
+      } catch (err) {
+        // Only tests may fall back to memory. On a device, silently using an
+        // in-memory database would lose everything entered this session.
+        if (!Platform.environment.containsKey('FLUTTER_TEST')) rethrow;
         dbPath = inMemoryDatabasePath;
       }
     }
 
     return await openDatabase(
       dbPath,
-      version: 9,
+      version: 10,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       onOpen: (db) async {
+        // A crash during a pull must never leave the outbox triggers disabled.
+        try {
+          await db.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+        } catch (_) {}
         await _ensureSalaryCategoryAssigned(db);
         await _ensureProductionBackendUrl(db);
       },
@@ -237,6 +258,10 @@ class DatabaseHelper {
     });
 
     await batch.commit(noResult: true);
+
+    // Sync v2: UIDs + trigger-based outbox. Seeded defaults are not queued; a new
+    // device pulls the server's copy before it pushes anything.
+    await applySyncV2Schema(db, enqueueExisting: false);
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -430,6 +455,12 @@ class DatabaseHelper {
     if (oldVersion < 9) {
       await _ensureProductionBackendUrl(db);
     }
+
+    if (oldVersion < 10) {
+      // Sync v2. Every existing record is queued so anything the old sync never
+      // delivered (including rows it gave up on) is guaranteed to be uploaded.
+      await applySyncV2Schema(db, enqueueExisting: true);
+    }
   }
 
   @visibleForTesting
@@ -493,6 +524,10 @@ class DatabaseHelper {
     required String operation,
     Map<String, dynamic>? payload,
   }) async {
+    // Retired by sync v2: database triggers now record every change (in the
+    // same statement as the write) into `sync_changes`. Kept so existing call
+    // sites compile; the legacy `sync_queue` is no longer written or drained.
+    if (_syncV2Enabled) return;
     var nowMs = DateTime.now().millisecondsSinceEpoch;
 
     final existing = await executor.query(
@@ -2402,9 +2437,12 @@ class DatabaseHelper {
     );
   }
 
+  /// Records with changes not yet acknowledged by the server (sync v2).
   Future<int> getPendingSyncCount() async {
     final db = await database;
-    final res = await db.rawQuery('SELECT COUNT(*) as cnt FROM sync_queue');
+    final res = await db.rawQuery(
+      "SELECT COUNT(DISTINCT entity || ':' || uid) AS cnt FROM sync_changes WHERE status = 'pending'",
+    );
     return Sqflite.firstIntValue(res) ?? 0;
   }
 
@@ -2473,7 +2511,10 @@ class DatabaseHelper {
     final expenses = await db.query('expenses');
     final incomes = await db.query('incomes');
     final transfers = await db.query('transfers');
-    final settings = await db.query('settings');
+    // Session tokens, password hashes and device-only settings never go into a backup file.
+    final settings = (await db.query('settings'))
+        .where((row) => !_localOnlySettingKeys.contains(row['key']))
+        .toList();
 
     return {
       'version': 2,
@@ -2645,80 +2686,71 @@ class DatabaseHelper {
   Future<void> clearAllData({bool keepSession = false}) async {
     final db = await database;
     await db.transaction((txn) async {
-      // Connection settings belong to the device, not the account, so they always survive.
-      final keysToKeep = keepSession
-          ? _localOnlySettingKeys.toList()
-          : const ['backend_api_url', 'backend_url_migrated_v9', 'cloud_sync_enabled'];
-      final preserved = await txn.query(
-        'settings',
-        where: 'key IN (${List.filled(keysToKeep.length, '?').join(',')})',
-        whereArgs: keysToKeep,
-      );
-
-      await txn.delete('expenses');
-      await txn.delete('incomes');
-      await txn.delete('transfers');
-      await txn.delete('categories');
-      await txn.delete('accounts');
-      await txn.delete('settings');
-      await txn.delete('sync_queue');
-
-      // Re-seed default settings, then restore device-local keys (session, backend URL).
-      final defaultSettings = AppSettings();
-      for (final entry in defaultSettings.toMap().entries) {
-        await txn.insert('settings', {'key': entry.key, 'value': entry.value});
+      // Without keepSession this is an account switch / full reset: the data
+      // belongs to the previous account, so the wipe must NOT reach any server.
+      // With keepSession ("Clear All Data"), the deletions sync like any other
+      // change (the server keeps recoverable tombstones of what was removed).
+      if (!keepSession) {
+        await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
       }
-      for (final row in preserved) {
-        await txn.insert('settings', row, conflictAlgorithm: ConflictAlgorithm.replace);
-      }
-
-      if (keepSession) {
-        // Server must be wiped before the re-seeded defaults are pushed:
-        // the queue is drained in insertion order.
-        await _enqueueSync(
-          txn,
-          entityType: 'workspace',
-          entityKey: 'clear_all',
-          operation: 'clear_all',
-          payload: {'reason': 'clear_all'},
+      try {
+        final keysToKeep = keepSession
+            ? _localOnlySettingKeys.toList()
+            : const ['backend_api_url', 'backend_url_migrated_v9', 'cloud_sync_enabled'];
+        final preserved = await txn.query(
+          'settings',
+          where: 'key IN (${List.filled(keysToKeep.length, '?').join(',')})',
+          whereArgs: keysToKeep,
         );
-      } else {
+
+        await txn.delete('expenses');
+        await txn.delete('incomes');
+        await txn.delete('transfers');
+        await txn.delete('categories');
+        await txn.delete('accounts');
+        await txn.delete('settings');
+        await txn.delete('sync_queue');
+        if (!keepSession) {
+          await txn.delete('sync_changes');
+          await txn.delete('sync_conflicts');
+        }
+
+        final defaultSettings = AppSettings();
+        for (final entry in defaultSettings.toMap().entries) {
+          await txn.insert('settings', {'key': entry.key, 'value': entry.value});
+        }
+        for (final row in preserved) {
+          await txn.insert('settings', row, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        if (!keepSession) {
+          await txn.delete('settings', where: "key IN ('sync_v2_cursor', 'sync_v2_bootstrapped', 'sync_v1_pending_clear_all')");
+        }
+
+        for (final cat in [...Category.defaultCategories, ...Category.defaultIncomeCategories]) {
+          await txn.insert('categories', cat.toMap());
+        }
+        for (final acc in Account.defaultAccounts) {
+          await txn.insert('accounts', acc.toMap());
+        }
+        if (!keepSession) {
+          // Triggers were off, so give the fresh defaults their deterministic UIDs.
+          for (final row in await txn.query('categories', columns: ['id'])) {
+            final id = row['id'] as int;
+            await txn.update('categories', {'uid': id <= 13 ? defaultUid('category', id) : uuidV4()}, where: 'id = ?', whereArgs: [id]);
+          }
+          for (final row in await txn.query('accounts', columns: ['id'])) {
+            final id = row['id'] as int;
+            await txn.update('accounts', {'uid': id <= 4 ? defaultUid('account', id) : uuidV4()}, where: 'id = ?', whereArgs: [id]);
+          }
+        }
         await txn.insert(
           'settings',
-          {'key': 'cloud_initial_sync_done', 'value': 'false'},
+          {'key': _accountsBackfillKey, 'value': 'true'},
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
+      } finally {
+        await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
       }
-
-      for (final cat in [...Category.defaultCategories, ...Category.defaultIncomeCategories]) {
-        final id = await txn.insert('categories', cat.toMap());
-        if (keepSession) {
-          await _enqueueSync(
-            txn,
-            entityType: 'category',
-            entityKey: id.toString(),
-            operation: 'upsert',
-            payload: {...cat.toMap(), 'id': id},
-          );
-        }
-      }
-      for (final acc in Account.defaultAccounts) {
-        final id = await txn.insert('accounts', acc.toMap());
-        if (keepSession) {
-          await _enqueueSync(
-            txn,
-            entityType: 'account',
-            entityKey: id.toString(),
-            operation: 'upsert',
-            payload: {...acc.toMap(), 'id': id},
-          );
-        }
-      }
-      await txn.insert(
-        'settings',
-        {'key': _accountsBackfillKey, 'value': 'true'},
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
     });
     _notifySyncQueueChanged();
   }
