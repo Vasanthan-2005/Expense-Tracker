@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { sessionOpts } from '../utils/transaction.js';
 
 /** Per-workspace, per-entity counter for server-assigned localIds. */
 const syncCounterSchema = new mongoose.Schema(
@@ -16,27 +17,30 @@ export const SyncCounter = mongoose.model('SyncCounter', syncCounterSchema);
 
 /**
  * Server-assigned localIds start at 1,000,000 so they can never collide with
- * the small autoincrement ids older phone app versions still write via v1 sync.
+ * the small autoincrement ids phone SQLite rows assign.
  */
 export const SERVER_LOCAL_ID_BASE = 1_000_000;
 
-export async function nextLocalId(Model, entity, workspaceId) {
-  const existing = await SyncCounter.findOne({ workspaceId, entity }).lean();
+export async function nextLocalId(Model, entity, workspaceId, session = null) {
+  const existing = await SyncCounter.findOne({ workspaceId, entity }, null, sessionOpts(session)).lean();
   if (!existing) {
-    const top = await Model.findOne({ workspaceId }).sort({ localId: -1 }).select('localId').lean();
+    const top = await Model.findOne({ workspaceId }, null, sessionOpts(session))
+      .sort({ localId: -1 })
+      .select('localId')
+      .lean();
     const start = Math.max(SERVER_LOCAL_ID_BASE, (top?.localId ?? 0) + 1) - 1;
     await SyncCounter.updateOne(
       { workspaceId, entity },
       { $max: { seq: start } },
-      { upsert: true },
+      sessionOpts(session, { upsert: true }),
     ).catch((err) => {
-      if (err?.code !== 11000) throw err; // concurrent first use: the other insert wins
+      if (err?.code !== 11000) throw err;
     });
   }
   const doc = await SyncCounter.findOneAndUpdate(
     { workspaceId, entity },
     { $inc: { seq: 1 } },
-    { returnDocument: 'after' },
+    sessionOpts(session, { returnDocument: 'after', upsert: true }),
   ).lean();
   return doc.seq;
 }

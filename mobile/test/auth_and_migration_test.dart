@@ -157,7 +157,15 @@ void main() {
       final token = await dbHelper.getSettingValue('auth_token');
       expect(server.authHeaders.last, equals('Bearer $token'), reason: 'synced as the newly registered user');
       expect(await dbHelper.getSettingValue('auth_user_id'), equals('usr_deferred_99'));
-      expect(await dbHelper.getSettingValue('auth_pending_secret'), equals(''));
+      expect(await dbHelper.getSettingValue('auth_pending_secret'), anyOf(isNull, isEmpty));
+
+      // Secrets must never live in plaintext SQLite `settings` table
+      final rawDb = await dbHelper.database;
+      final leaked = await rawDb.query(
+        'settings',
+        where: "key IN ('auth_token', 'auth_local_pass_hash', 'auth_pending_secret')",
+      );
+      expect(leaked, isEmpty);
     });
 
     test('3. Forgot password reset using Master ID and Master Password updates credentials', () async {

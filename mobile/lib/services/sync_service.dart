@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../core/database/database_helper.dart';
+import '../sync/historical_migration.dart';
+import '../sync/sync_checksum.dart';
 import '../sync/sync_ids.dart';
 import '../sync/sync_v2_schema.dart';
 import 'auth_service.dart';
@@ -19,81 +21,200 @@ typedef SyncHttp = Future<({int statusCode, String body})> Function(
   String? body,
 );
 
+/// Accurate Phase 14 synchronisation lifecycle states.
+enum SyncPhase {
+  pending,
+  synchronising,
+  partiallySynchronised,
+  failed,
+  verificationRequired,
+  fullySynchronised,
+}
+
 class SyncStatusInfo {
-  /// Records with local changes not yet acknowledged by the server.
   final int pendingCount;
-
-  /// Records the server rejected as invalid; kept locally and shown to the user.
   final int failedCount;
-
-  /// Edits superseded by a newer version from another device (kept for review).
+  final int deadLetterCount;
+  final int quarantinedCount;
   final int conflictCount;
+  final int verifiedCount;
+  final int totalLocalRecords;
+  final int totalCloudRecords;
+  final int missingCount;
+  final int duplicateCount;
   final bool isSyncing;
   final bool waitingForNetwork;
   final bool sessionExpired;
+  final SyncPhase phase;
   final DateTime? lastSyncAt;
+  final DateTime? lastVerifiedAt;
+  final DateTime? lastReconciledAt;
+  final String? migrationStatus;
+  final int migrationTotalIdentified;
+  final int migrationMigratedCount;
+  final int migrationVerifiedCount;
   final String? lastError;
 
   const SyncStatusInfo({
     this.pendingCount = 0,
     this.failedCount = 0,
+    this.deadLetterCount = 0,
+    this.quarantinedCount = 0,
     this.conflictCount = 0,
+    this.verifiedCount = 0,
+    this.totalLocalRecords = 0,
+    this.totalCloudRecords = 0,
+    this.missingCount = 0,
+    this.duplicateCount = 0,
     this.isSyncing = false,
     this.waitingForNetwork = false,
     this.sessionExpired = false,
+    this.phase = SyncPhase.pending,
     this.lastSyncAt,
+    this.lastVerifiedAt,
+    this.lastReconciledAt,
+    this.migrationStatus,
+    this.migrationTotalIdentified = 0,
+    this.migrationMigratedCount = 0,
+    this.migrationVerifiedCount = 0,
     this.lastError,
   });
 
-  /// One-line state for the UI.
+  String get statusText {
+    switch (phase) {
+      case SyncPhase.pending:
+        return 'Pending';
+      case SyncPhase.synchronising:
+        return 'Synchronising';
+      case SyncPhase.partiallySynchronised:
+        return 'Partially synchronised';
+      case SyncPhase.failed:
+        return 'Failed';
+      case SyncPhase.verificationRequired:
+        return 'Verification required';
+      case SyncPhase.fullySynchronised:
+        return 'Fully synchronised';
+    }
+  }
+
+  /// Never reports 100% unless all verification checks pass cleanly.
+  double get completionPercent {
+    if (totalLocalRecords == 0) {
+      return phase == SyncPhase.fullySynchronised ? 100.0 : 0.0;
+    }
+    final is100 = phase == SyncPhase.fullySynchronised &&
+        pendingCount == 0 &&
+        failedCount == 0 &&
+        deadLetterCount == 0 &&
+        quarantinedCount == 0 &&
+        conflictCount == 0 &&
+        missingCount == 0 &&
+        duplicateCount == 0 &&
+        verifiedCount >= totalLocalRecords;
+    if (is100) return 100.0;
+    final ratio = (verifiedCount / totalLocalRecords * 100.0).clamp(0.0, 99.9);
+    return double.parse(ratio.toStringAsFixed(1));
+  }
+
+  /// One-line state for settings & banners.
   String get label {
     if (sessionExpired) return 'Sign in again to resume sync';
-    if (isSyncing) return 'Syncing…';
-    if (failedCount > 0) return '$failedCount change${failedCount == 1 ? '' : 's'} need attention';
+    if (isSyncing) return 'Synchronising…';
+    if (failedCount > 0 || deadLetterCount > 0) {
+      final n = failedCount + deadLetterCount;
+      return 'Failed · $n change${n == 1 ? '' : 's'} need attention';
+    }
+    if (conflictCount > 0) {
+      return 'Partially synchronised · $conflictCount conflict${conflictCount == 1 ? '' : 's'}';
+    }
     if (pendingCount > 0) {
       return waitingForNetwork
-          ? '$pendingCount saved on this phone · waiting for connection'
-          : '$pendingCount saved on this phone · waiting to sync';
+          ? 'Pending · $pendingCount saved locally · waiting for connection'
+          : 'Pending · $pendingCount saved locally · waiting to sync';
     }
-    return lastSyncAt == null ? 'Not synced yet' : 'All changes synced';
+    if (phase == SyncPhase.fullySynchronised) return 'Fully synchronised';
+    if (lastSyncAt == null) return 'Pending · Not synced yet';
+    return 'Verification required';
   }
 
   SyncStatusInfo copyWith({
     int? pendingCount,
     int? failedCount,
+    int? deadLetterCount,
+    int? quarantinedCount,
     int? conflictCount,
+    int? verifiedCount,
+    int? totalLocalRecords,
+    int? totalCloudRecords,
+    int? missingCount,
+    int? duplicateCount,
     bool? isSyncing,
     bool? waitingForNetwork,
     bool? sessionExpired,
+    SyncPhase? phase,
     DateTime? lastSyncAt,
+    DateTime? lastVerifiedAt,
+    DateTime? lastReconciledAt,
+    String? migrationStatus,
+    int? migrationTotalIdentified,
+    int? migrationMigratedCount,
+    int? migrationVerifiedCount,
     String? lastError,
     bool clearError = false,
   }) {
     return SyncStatusInfo(
       pendingCount: pendingCount ?? this.pendingCount,
       failedCount: failedCount ?? this.failedCount,
+      deadLetterCount: deadLetterCount ?? this.deadLetterCount,
+      quarantinedCount: quarantinedCount ?? this.quarantinedCount,
       conflictCount: conflictCount ?? this.conflictCount,
+      verifiedCount: verifiedCount ?? this.verifiedCount,
+      totalLocalRecords: totalLocalRecords ?? this.totalLocalRecords,
+      totalCloudRecords: totalCloudRecords ?? this.totalCloudRecords,
+      missingCount: missingCount ?? this.missingCount,
+      duplicateCount: duplicateCount ?? this.duplicateCount,
       isSyncing: isSyncing ?? this.isSyncing,
       waitingForNetwork: waitingForNetwork ?? this.waitingForNetwork,
       sessionExpired: sessionExpired ?? this.sessionExpired,
+      phase: phase ?? this.phase,
       lastSyncAt: lastSyncAt ?? this.lastSyncAt,
+      lastVerifiedAt: lastVerifiedAt ?? this.lastVerifiedAt,
+      lastReconciledAt: lastReconciledAt ?? this.lastReconciledAt,
+      migrationStatus: migrationStatus ?? this.migrationStatus,
+      migrationTotalIdentified: migrationTotalIdentified ?? this.migrationTotalIdentified,
+      migrationMigratedCount: migrationMigratedCount ?? this.migrationMigratedCount,
+      migrationVerifiedCount: migrationVerifiedCount ?? this.migrationVerifiedCount,
       lastError: clearError ? null : (lastError ?? this.lastError),
     );
   }
 }
 
-/// Result of comparing this device with the server, record by record.
+/// Result of verifying every local record against MongoDB by permanent UUID v7,
+/// optimistic version, canonical SHA-256 checksum, and relationship integrity.
 class IntegrityReport {
   final int localRecords;
   final int serverRecords;
   final int pending;
   final int failed;
+  final int deadLettered;
+  final int quarantinedLocal;
   final int verified;
+  final int openConflicts;
   final List<String> missingOnServer; // entity:uid
   final List<String> serverOnly; // entity:uid
   final List<String> versionMismatch; // entity:uid
+  final List<String> checksumMismatch; // entity:uid
+  final List<String> relationshipErrors; // entity:uid
   final int duplicateUids;
   final bool v1ClearAllPending;
+  final SyncPhase phase;
+  final DateTime? lastSyncAt;
+  final DateTime? lastVerifiedAt;
+  final DateTime? lastReconciledAt;
+  final String? migrationStatus;
+  final int migrationTotalIdentified;
+  final int migrationMigratedCount;
+  final int migrationVerifiedCount;
   final DateTime generatedAt;
 
   const IntegrityReport({
@@ -101,16 +222,46 @@ class IntegrityReport {
     required this.serverRecords,
     required this.pending,
     required this.failed,
+    this.deadLettered = 0,
+    this.quarantinedLocal = 0,
     required this.verified,
+    this.openConflicts = 0,
     required this.missingOnServer,
     required this.serverOnly,
     required this.versionMismatch,
+    this.checksumMismatch = const [],
+    this.relationshipErrors = const [],
     required this.duplicateUids,
     required this.v1ClearAllPending,
+    this.phase = SyncPhase.verificationRequired,
+    this.lastSyncAt,
+    this.lastVerifiedAt,
+    this.lastReconciledAt,
+    this.migrationStatus,
+    this.migrationTotalIdentified = 0,
+    this.migrationMigratedCount = 0,
+    this.migrationVerifiedCount = 0,
     required this.generatedAt,
   });
 
-  bool get healthy => missingOnServer.isEmpty && duplicateUids == 0 && failed == 0;
+  bool get healthy =>
+      missingOnServer.isEmpty &&
+      versionMismatch.isEmpty &&
+      checksumMismatch.isEmpty &&
+      relationshipErrors.isEmpty &&
+      duplicateUids == 0 &&
+      failed == 0 &&
+      deadLettered == 0 &&
+      quarantinedLocal == 0 &&
+      openConflicts == 0 &&
+      verified == localRecords;
+
+  double get completionPercent {
+    if (localRecords == 0) return healthy ? 100.0 : 0.0;
+    if (healthy && pending == 0) return 100.0;
+    final ratio = (verified / localRecords * 100.0).clamp(0.0, 99.9);
+    return double.parse(ratio.toStringAsFixed(1));
+  }
 }
 
 class _Group {
@@ -130,19 +281,7 @@ class _HttpFailure implements Exception {
   _HttpFailure(this.status, this.message);
 }
 
-/// Zero-data-loss sync (protocol v2).
-///
-/// * Every local write is captured by SQLite triggers into `sync_changes` in the
-///   same statement as the data, so nothing can be written without being queued.
-/// * Pushed records carry a stable UID and a mutation id reused on every retry;
-///   the server applies each mutation exactly once.
-/// * Outbox rows are deleted only after the server acknowledges *those exact*
-///   rows. Edits made while a push is in flight stay queued.
-/// * Network errors, timeouts, 5xx and 429 are retried forever with exponential
-///   backoff and jitter — they never cause data to be abandoned. Only records the
-///   server rejects as invalid are set aside (kept locally, shown to the user).
-/// * A new install pulls before it pushes; an upgraded install pushes its legacy
-///   records first so the server adopts them instead of duplicating.
+/// Zero-data-loss bidirectional sync & verification engine (protocol v2).
 class SyncService with ChangeNotifier {
   static final SyncService instance = SyncService._internal();
   SyncService._internal();
@@ -150,7 +289,9 @@ class SyncService with ChangeNotifier {
   static const Duration _defaultDebounce = Duration(seconds: 2);
   static const Duration _periodicInterval = Duration(seconds: 60);
   static const int _pushBatch = 100;
-  static const Duration _requestTimeout = Duration(seconds: 70); // Render free tier can take ~50 s to wake
+  static const int _maxNonNetworkAttempts = 8;
+  static const int _staleLockMs = 5 * 60 * 1000;
+  static const Duration _requestTimeout = Duration(seconds: 70);
 
   @visibleForTesting
   bool allowInTests = false;
@@ -210,21 +351,107 @@ class SyncService with ChangeNotifier {
     DatabaseHelper.instance.onSyncQueueChanged = null;
   }
 
+  SyncPhase _computePhase({
+    required bool isSyncing,
+    required int pending,
+    required int failed,
+    required int deadLetter,
+    required int quarantinedLocal,
+    required int conflicts,
+    required int verifiedCount,
+    required int totalLocal,
+    required int missing,
+    required int duplicates,
+    required DateTime? lastSyncAt,
+    required DateTime? lastVerifiedAt,
+  }) {
+    if (isSyncing) return SyncPhase.synchronising;
+    if (failed > 0 || deadLetter > 0 || quarantinedLocal > 0) return SyncPhase.failed;
+    if (conflicts > 0 || missing > 0 || duplicates > 0) return SyncPhase.partiallySynchronised;
+    if (pending > 0) {
+      return (verifiedCount > 0 || lastVerifiedAt != null)
+          ? SyncPhase.partiallySynchronised
+          : SyncPhase.pending;
+    }
+    if (lastVerifiedAt != null && verifiedCount >= totalLocal && (totalLocal > 0 || lastSyncAt != null)) {
+      return SyncPhase.fullySynchronised;
+    }
+    if (lastSyncAt != null) return SyncPhase.verificationRequired;
+    return SyncPhase.pending;
+  }
+
   Future<void> refreshStatus() async {
     try {
-      final db = await DatabaseHelper.instance.database;
-      final pending = await DatabaseHelper.instance.getPendingSyncCount();
-      final failed = Sqflite.firstIntValue(await db.rawQuery(
-              "SELECT COUNT(DISTINCT entity || ':' || uid) FROM sync_changes WHERE status = 'quarantined'")) ??
+      final helper = DatabaseHelper.instance;
+      final db = await helper.database;
+      final pending = await helper.getPendingSyncCount();
+      final rejected = Sqflite.firstIntValue(
+            await db.rawQuery("SELECT COUNT(DISTINCT entity || ':' || uid) FROM sync_changes WHERE status = 'quarantined'"),
+          ) ??
           0;
-      final conflicts = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM sync_conflicts WHERE reviewed = 0')) ?? 0;
-      final last = await DatabaseHelper.instance.getSettingValue('sync_last_success_at');
+      final deadLetter = await helper.getDeadLetterCount();
+      final quarantinedLocal = await helper.getQuarantinedCount();
+      final conflicts = await helper.getOpenConflictCount();
+      final counts = await helper.getLocalRecordCounts();
+      final totalLocal = counts['total'] ?? 0;
+
+      // Count local records confirmed persisted (version > 0 & canonical checksum matches last_synced_checksum)
+      var verifiedCount = 0;
+      for (final t in kSyncedTables) {
+        final v = Sqflite.firstIntValue(
+              await db.rawQuery(
+                "SELECT COUNT(*) FROM ${t.table} WHERE COALESCE(is_deleted, 0) = 0 AND server_version > 0 AND (last_synced_checksum IS NULL OR last_synced_checksum = checksum)",
+              ),
+            ) ??
+            0;
+        verifiedCount += v;
+      }
+
+      final lastSyncRaw = await helper.getSettingValue('sync_last_success_at');
+      final lastVerRaw = await helper.getSettingValue('sync_last_verified_at');
+      final lastRecRaw = await helper.getSettingValue('sync_last_reconciliation_at');
+      final lastSyncAt = lastSyncRaw != null ? DateTime.tryParse(lastSyncRaw) : null;
+      final lastVerifiedAt = lastVerRaw != null ? DateTime.tryParse(lastVerRaw) : null;
+      final lastReconciledAt = lastRecRaw != null ? DateTime.tryParse(lastRecRaw) : null;
+
+      final mig = await HistoricalMigrationService.getLatestMigrationRun(db);
+      final migStatus = mig?['status'] as String?;
+      final migTotal = (mig?['total_identified'] as int?) ?? 0;
+      final migMigrated = (mig?['migrated_count'] as int?) ?? verifiedCount;
+      final migVerified = (mig?['verified_count'] as int?) ?? verifiedCount;
+
+      final phase = _computePhase(
+        isSyncing: _isSyncing,
+        pending: pending,
+        failed: rejected,
+        deadLetter: deadLetter,
+        quarantinedLocal: quarantinedLocal,
+        conflicts: conflicts,
+        verifiedCount: verifiedCount,
+        totalLocal: totalLocal,
+        missing: _status.missingCount,
+        duplicates: _status.duplicateCount,
+        lastSyncAt: lastSyncAt,
+        lastVerifiedAt: lastVerifiedAt,
+      );
+
       _status = _status.copyWith(
         pendingCount: pending,
-        failedCount: failed,
+        failedCount: rejected + deadLetter,
+        deadLetterCount: deadLetter,
+        quarantinedCount: quarantinedLocal,
         conflictCount: conflicts,
+        verifiedCount: verifiedCount,
+        totalLocalRecords: totalLocal,
+        phase: phase,
         sessionExpired: sessionExpired,
-        lastSyncAt: last != null ? DateTime.tryParse(last) : null,
+        lastSyncAt: lastSyncAt,
+        lastVerifiedAt: lastVerifiedAt,
+        lastReconciledAt: lastReconciledAt,
+        migrationStatus: migStatus,
+        migrationTotalIdentified: migTotal,
+        migrationMigratedCount: migMigrated,
+        migrationVerifiedCount: migVerified,
       );
       notifyListeners();
     } catch (_) {}
@@ -240,10 +467,6 @@ class SyncService with ChangeNotifier {
   Future<bool>? _inflight;
   bool _lastResult = false;
 
-  /// Runs one full sync cycle. Never throws; returns true when everything that
-  /// was due has been acknowledged and the pull completed. A caller arriving
-  /// while a cycle is running waits for it (and a manual sync then runs its own
-  /// pass) instead of being told "failed".
   Future<bool> flushPending({bool ignoreBackoff = false}) async {
     if (kIsWeb || _isBlockedInTestEnv) return false;
     while (_inflight != null) {
@@ -261,7 +484,7 @@ class SyncService with ChangeNotifier {
 
   Future<bool> _flush(bool ignoreBackoff) async {
     _isSyncing = true;
-    _status = _status.copyWith(isSyncing: true);
+    _status = _status.copyWith(isSyncing: true, phase: SyncPhase.synchronising);
     notifyListeners();
     var ok = false;
     try {
@@ -276,13 +499,16 @@ class SyncService with ChangeNotifier {
     return ok;
   }
 
+  String _cleanBaseUrl(String raw) =>
+      raw.trim().replaceAll(RegExp(r'/+$'), '').replaceFirst(RegExp(r'/api$'), '');
+
   Future<bool> _runCycle({required bool ignoreBackoff}) async {
     final helper = DatabaseHelper.instance;
     var settings = await helper.getSettings();
     if (!settings.isCloudSyncEnabled || settings.backendUrl.trim().isEmpty || !settings.isAuthenticated) {
       return false;
     }
-    final baseUrl = settings.backendUrl.trim().replaceAll(RegExp(r'/+$'), '').replaceFirst(RegExp(r'/api$'), '');
+    final baseUrl = _cleanBaseUrl(settings.backendUrl);
 
     if (await helper.getSettingValue('auth_pending_sync') == 'register') {
       final regOk = await AuthService.instance.completePendingRegistration(baseUrl);
@@ -298,23 +524,41 @@ class SyncService with ChangeNotifier {
     if (token == _rejectedAuthToken) return false;
     _rejectedAuthToken = null;
 
+    final db = await helper.database;
+    // Recover from any interrupted push by releasing expired worker locks.
+    await db.rawUpdate(
+      "UPDATE sync_changes SET worker_id = NULL, locked_at = NULL WHERE locked_at IS NOT NULL AND locked_at < ?",
+      [clock() - _staleLockMs],
+    );
+
     try {
+      await HistoricalMigrationService.ensureReferencedEntitiesQueued(db);
       final bootstrapped = await helper.getSettingValue('sync_v2_bootstrapped') == 'true';
       if (!bootstrapped) {
-        final db = await helper.database;
-        final legacy = Sqflite.firstIntValue(
-                await db.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE legacy = 1 AND status = 'pending'")) ??
+        final legacyCount = Sqflite.firstIntValue(
+              await db.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE legacy = 1 AND status = 'pending'"),
+            ) ??
             0;
-        // Upgraded phone: upload (and let the server adopt) existing records first.
-        if (legacy > 0 && !await _pushAll(baseUrl, token, ignoreBackoff: true)) return false;
-        // Fresh install: take the server's copy before pushing anything.
+        if (legacyCount > 0 && !await _pushAll(baseUrl, token, ignoreBackoff: true)) return false;
         if (!await _pullAll(baseUrl, token)) return false;
         await helper.setLocalMetaSetting('sync_v2_bootstrapped', 'true');
       }
+
       final pushed = await _pushAll(baseUrl, token, ignoreBackoff: ignoreBackoff);
       final pulled = await _pullAll(baseUrl, token);
+
       if (pushed && pulled) {
-        await helper.setLocalMetaSetting('sync_last_success_at', DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String());
+        final verified = await _verifyPersistedState(baseUrl, token);
+        await helper.setLocalMetaSetting(
+          'sync_last_success_at',
+          DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String(),
+        );
+        if (verified) {
+          await helper.setLocalMetaSetting(
+            'sync_last_verified_at',
+            DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String(),
+          );
+        }
         _status = _status.copyWith(clearError: true, waitingForNetwork: false);
       }
       return pushed && pulled;
@@ -329,23 +573,92 @@ class SyncService with ChangeNotifier {
     }
   }
 
+  /// Explicitly triggers a multi-source historical scan, queues any un-synced records, pushes, pulls, and verifies.
+  Future<HistoricalMigrationSummary> runHistoricalMigration({
+    List<String> additionalDatabasePaths = const [],
+  }) async {
+    final db = await DatabaseHelper.instance.database;
+    final discovered = additionalDatabasePaths.isNotEmpty
+        ? additionalDatabasePaths
+        : await HistoricalMigrationService.discoverSecondaryDatabasePaths(db.path);
+    final summary = await HistoricalMigrationService.scanAndPrepareMigration(
+      db,
+      additionalDatabasePaths: discovered,
+      queueUnsyncedDefaults: true,
+    );
+    await refreshStatus();
+    await flushPending(ignoreBackoff: true);
+
+    final settings = await DatabaseHelper.instance.getSettings();
+    final token = settings.authToken;
+    if (token != null && token.isNotEmpty && settings.backendUrl.trim().isNotEmpty) {
+      final baseUrl = _cleanBaseUrl(settings.backendUrl);
+      final postVerify = await _loadLatestVerifiedCount(db);
+      final finalStatus = _status.pendingCount == 0 && _status.failedCount == 0 && summary.quarantinedCount == 0
+          ? 'completed'
+          : 'partial';
+      await db.update(
+        'migration_runs',
+        {
+          'status': finalStatus,
+          'migrated_count': postVerify,
+          'verified_count': postVerify,
+          'completed_at': clock(),
+        },
+        where: 'run_id = ?',
+        whereArgs: [summary.runId],
+      );
+      try {
+        await _request('POST', '$baseUrl/api/sync/v2/migration-report', token, {
+          'status': finalStatus,
+          'totalIdentified': summary.totalIdentified,
+          'migratedCount': postVerify,
+          'verifiedCount': postVerify,
+        });
+      } catch (_) {}
+      await refreshStatus();
+    }
+    return summary;
+  }
+
+  Future<int> _loadLatestVerifiedCount(Database db) async {
+    var count = 0;
+    for (final t in kSyncedTables) {
+      count += Sqflite.firstIntValue(
+            await db.rawQuery(
+              'SELECT COUNT(*) FROM ${t.table} WHERE COALESCE(is_deleted, 0) = 0 AND server_version > 0 AND checksum = last_synced_checksum',
+            ),
+          ) ??
+          0;
+    }
+    return count;
+  }
+
   /* ---------------------------------------------------------------- push */
 
   Future<bool> _pushAll(String baseUrl, String token, {required bool ignoreBackoff}) async {
     final db = await DatabaseHelper.instance.database;
-    for (var round = 0; round < 200; round++) {
+    final workerId = uuidV7();
+    for (var round = 0; round < 500; round++) {
       final now = clock();
       final rows = await db.query(
         'sync_changes',
-        where: ignoreBackoff ? "status = 'pending'" : "status = 'pending' AND next_attempt_at <= ?",
-        whereArgs: ignoreBackoff ? null : [now],
+        where: ignoreBackoff
+            ? "status IN ('pending', 'retry') AND (worker_id IS NULL OR locked_at < ?)"
+            : "status IN ('pending', 'retry') AND next_attempt_at <= ? AND (worker_id IS NULL OR locked_at < ?)",
+        whereArgs: ignoreBackoff ? [now - _staleLockMs] : [now, now - _staleLockMs],
         orderBy: 'id ASC',
         limit: 1000,
       );
-      if (rows.isEmpty) return true;
+      if (rows.isEmpty) {
+        // Double-check no remaining rows are held with future backoff when caller asked ignoreBackoff=false
+        final remaining = Sqflite.firstIntValue(
+              await db.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE status IN ('pending', 'retry')"),
+            ) ??
+            0;
+        return remaining == 0 || !ignoreBackoff;
+      }
 
-      // Coalesce per record; send its newest change, ordered by first change (FIFO),
-      // so referenced records (accounts, categories) go before what references them.
       final groups = <String, _Group>{};
       for (final r in rows) {
         groups.putIfAbsent('${r['entity']}|${r['uid']}', () => _Group(r['entity'] as String, r['uid'] as String)).rows.add(r);
@@ -353,32 +666,62 @@ class SyncService with ChangeNotifier {
       final ordered = groups.values.toList()..sort((a, b) => a.firstId.compareTo(b.firstId));
       final batch = ordered.take(_pushBatch).toList();
 
+      final claimIds = batch.expand((g) => g.ids).toList();
+      final claimPh = List.filled(claimIds.length, '?').join(',');
+      await db.rawUpdate(
+        "UPDATE sync_changes SET worker_id = ?, locked_at = ? WHERE id IN ($claimPh)",
+        [workerId, now, ...claimIds],
+      );
+
       final mutations = <Map<String, Object?>>[];
       final byMutation = <String, _Group>{};
+      final sentChecksums = <String, String>{};
       for (final g in batch) {
         final m = await _buildMutation(db, g);
         mutations.add(m);
-        byMutation[m['mutationId'] as String] = g;
+        final mId = m['mutationId'] as String;
+        byMutation[mId] = g;
+        if (m['checksum'] is String) sentChecksums[mId] = m['checksum'] as String;
       }
 
-      final res = await _request('POST', '$baseUrl/api/sync/v2/push', token, {'mutations': mutations}, onTransportFailure: () => _backoff(db, batch));
-      final results = (res['results'] as List?) ?? const [];
-      final seen = <String>{};
-      var resolved = 0;
-      for (final raw in results) {
-        if (raw is! Map) continue;
-        final r = raw.cast<String, Object?>();
-        final g = byMutation[r['mutationId']];
-        if (g == null) continue;
-        seen.add(r['mutationId'] as String);
-        if (r['status'] == 'applied' || r['status'] == 'conflict' || r['status'] == 'rejected') resolved++;
-        await _applyResult(db, g, r);
+      final batchIdempotencyKey = uuidV7(now);
+      try {
+        final res = await _request(
+          'POST',
+          '$baseUrl/api/sync/v2/push',
+          token,
+          {'mutations': mutations, 'idempotencyKey': batchIdempotencyKey},
+          extraHeaders: {'X-Idempotency-Key': batchIdempotencyKey},
+          onTransportFailure: () => _backoff(db, batch, isTransportError: true),
+        );
+        final results = (res['results'] as List?) ?? const [];
+        final seen = <String>{};
+        var resolved = 0;
+        for (final raw in results) {
+          if (raw is! Map) continue;
+          final r = raw.cast<String, Object?>();
+          final mutId = r['mutationId'] as String?;
+          if (mutId == null) continue;
+          final g = byMutation[mutId];
+          if (g == null) continue;
+          seen.add(mutId);
+          if (r['status'] == 'applied' || r['status'] == 'conflict' || r['status'] == 'rejected') {
+            resolved++;
+          }
+          await _applyResult(db, g, r, sentChecksum: sentChecksums[mutId]);
+        }
+        await _backoff(
+          db,
+          batch.where((g) => !seen.contains(g.latest['mutation_id'])).toList(),
+          isTransportError: false,
+        );
+        if (resolved == 0) return false;
+      } finally {
+        await db.rawUpdate(
+          "UPDATE sync_changes SET worker_id = NULL, locked_at = NULL WHERE worker_id = ?",
+          [workerId],
+        );
       }
-      // Anything the server did not answer for stays queued, with backoff.
-      await _backoff(db, batch.where((g) => !seen.contains(g.latest['mutation_id'])).toList());
-      // Everything in this round was deferred (e.g. waiting for a reference):
-      // stop instead of spinning; the backoff schedules the next attempt.
-      if (resolved == 0) return false;
     }
     return false;
   }
@@ -394,16 +737,24 @@ class SyncService with ChangeNotifier {
     };
     if (g.entity == 'setting') {
       final rows = await db.query('settings', where: 'key = ?', whereArgs: [g.uid], limit: 1);
+      final data = {'value': rows.isEmpty ? '' : '${rows.first['value']}', 'updated_at': latest['changed_at']};
       mutation['op'] = 'upsert';
       mutation['baseVersion'] = await _settingVersion(db, g.uid);
-      mutation['data'] = {'value': rows.isEmpty ? '' : '${rows.first['value']}', 'updated_at': latest['changed_at']};
+      mutation['data'] = data;
+      mutation['checksum'] = SyncChecksum.computeRecordChecksum('setting', {'uid': g.uid, ...data, 'is_deleted': false});
       return mutation;
     }
     final table = kSyncedTables.firstWhere((t) => t.entity == g.entity).table;
     final rows = await db.query(table, where: 'uid = ?', whereArgs: [g.uid], limit: 1);
-    if (latest['op'] == 'delete' || rows.isEmpty) {
+    if (latest['op'] == 'delete' || rows.isEmpty || (rows.first['is_deleted'] as int? ?? 0) == 1) {
       mutation['op'] = 'delete';
-      mutation['baseVersion'] = 0; // the server resolves by time; deletes never lose data (tombstone snapshot)
+      // Send baseVersion from local tombstone or existing row so server validates optimistic concurrency.
+      var baseVer = rows.isNotEmpty ? ((rows.first['server_version'] as int?) ?? 0) : 0;
+      if (baseVer == 0) {
+        final tomb = await db.query('local_tombstones', columns: ['version'], where: 'entity = ? AND uid = ?', whereArgs: [g.entity, g.uid], limit: 1);
+        if (tomb.isNotEmpty) baseVer = (tomb.first['version'] as int?) ?? 0;
+      }
+      mutation['baseVersion'] = baseVer;
       mutation['data'] = {if (g.legacy && localId != null) 'legacy_local_id': localId};
       return mutation;
     }
@@ -411,6 +762,8 @@ class SyncService with ChangeNotifier {
     mutation['op'] = 'upsert';
     mutation['baseVersion'] = row['server_version'] ?? 0;
     final data = await _toWire(db, g.entity, row, latest['changed_at'] as int);
+    final checksum = SyncChecksum.computeRecordChecksum(g.entity, {...data, 'uid': g.uid, 'is_deleted': false});
+    mutation['checksum'] = checksum;
     if (g.legacy) data['legacy_local_id'] = row['id'];
     mutation['data'] = data;
     return mutation;
@@ -426,7 +779,7 @@ class SyncService with ChangeNotifier {
 
   Future<Map<String, Object?>> _toWire(Database db, String entity, Map<String, Object?> r, int changedAt) async {
     final created = r['created_at'] as int? ?? changedAt;
-    final updated = r['updated_at'] as int? ?? changedAt;
+    final updated = r['updated_at'] as int? ?? created;
     switch (entity) {
       case 'account':
         return {
@@ -439,7 +792,7 @@ class SyncService with ChangeNotifier {
           'balance_mode': r['balance_mode'] ?? 'overall',
           'is_credit_card': _bool(r['is_credit_card']),
           'created_at': created,
-          'updated_at': max(updated, changedAt),
+          'updated_at': updated,
         };
       case 'category':
         return {
@@ -452,7 +805,7 @@ class SyncService with ChangeNotifier {
           'sort_order': r['sort_order'] ?? 0,
           'type': r['type'] ?? 'expense',
           'created_at': created,
-          'updated_at': max(updated, changedAt),
+          'updated_at': updated,
         };
       case 'expense':
         return {
@@ -496,21 +849,49 @@ class SyncService with ChangeNotifier {
     return int.tryParse(v ?? '') ?? 0;
   }
 
-  Future<void> _applyResult(Database db, _Group g, Map<String, Object?> r) async {
+  Future<void> _applyResult(
+    Database db,
+    _Group g,
+    Map<String, Object?> r, {
+    String? sentChecksum,
+  }) async {
     final status = r['status'];
     final ids = g.ids;
     final ph = List.filled(ids.length, '?').join(',');
+
+    // Never accept an applied ack if backend explicitly reported persisted == false.
+    if (status == 'applied' && r.containsKey('persisted') && r['persisted'] != true) {
+      await _backoff(db, [g], error: 'Server did not verify persistence', isTransportError: false);
+      return;
+    }
+
     if (status == 'applied' || status == 'conflict') {
       await db.transaction((txn) async {
         await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
         try {
-          if (status == 'conflict' && r['server'] is Map) {
-            await _logConflict(txn, g, (r['server'] as Map).cast<String, Object?>());
-            await _applyRemote(txn, (r['server'] as Map).cast<String, Object?>());
+          if (status == 'conflict') {
+            // Phase 5: NEVER silently overwrite local record with cloud data; preserve both in sync_conflicts.
+            await _logConflict(txn, g, r);
           } else if (status == 'applied') {
-            await _setVersion(txn, g.entity, g.uid, (r['version'] as num?)?.toInt() ?? 0);
+            final serverChecksum = (r['checksum'] as String?) ?? sentChecksum;
+            await _setVersionAndChecksum(
+              txn,
+              g.entity,
+              g.uid,
+              (r['version'] as num?)?.toInt() ?? 0,
+              checksum: serverChecksum,
+              createdAtMs: (r['createdAtMs'] as num?)?.toInt(),
+            );
+            if (r['deleted'] == true) {
+              await txn.update(
+                'local_tombstones',
+                {'synced': 1, 'version': (r['version'] as num?)?.toInt() ?? 1},
+                where: 'entity = ? AND uid = ?',
+                whereArgs: [g.entity, g.uid],
+              );
+            }
           }
-          // Remove exactly the acknowledged rows; later edits stay queued.
+          // Delete ONLY the exact acknowledged mutation rows; concurrent in-flight edits stay queued.
           await txn.delete('sync_changes', where: 'id IN ($ph)', whereArgs: ids);
         } finally {
           await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
@@ -518,53 +899,103 @@ class SyncService with ChangeNotifier {
       });
     } else if (status == 'rejected') {
       await db.rawUpdate(
-        "UPDATE sync_changes SET status = 'quarantined', last_error = ? WHERE id IN ($ph)",
+        "UPDATE sync_changes SET status = 'quarantined', last_error = ?, last_error_code = 'REJECTED', worker_id = NULL, locked_at = NULL WHERE id IN ($ph)",
         ['${r['error'] ?? 'rejected by server'}', ...ids],
       );
     } else {
-      await _backoff(db, [g], error: '${r['error'] ?? status}');
+      await _backoff(db, [g], error: '${r['error'] ?? status}', isTransportError: false);
     }
   }
 
-  Future<void> _setVersion(DatabaseExecutor txn, String entity, String uid, int version) async {
+  Future<void> _setVersionAndChecksum(
+    DatabaseExecutor txn,
+    String entity,
+    String uid,
+    int version, {
+    String? checksum,
+    int? createdAtMs,
+  }) async {
     if (entity == 'setting') {
-      await txn.insert('settings', {'key': 'sync_v2_setting_version:$uid', 'value': '$version'},
-          conflictAlgorithm: ConflictAlgorithm.replace);
+      await txn.insert(
+        'settings',
+        {'key': 'sync_v2_setting_version:$uid', 'value': '$version'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
       return;
     }
     final table = kSyncedTables.firstWhere((t) => t.entity == entity).table;
-    await txn.update(table, {'server_version': version}, where: 'uid = ?', whereArgs: [uid]);
+    final updates = <String, Object?>{'server_version': version};
+    if (createdAtMs != null && createdAtMs > 0) {
+      updates['created_at'] = createdAtMs;
+    }
+    if (checksum != null && checksum.isNotEmpty) {
+      updates['checksum'] = checksum;
+      updates['last_synced_checksum'] = checksum;
+    }
+    await txn.update(table, updates, where: 'uid = ?', whereArgs: [uid]);
   }
 
-  Future<void> _logConflict(DatabaseExecutor txn, _Group g, Map<String, Object?> server) async {
+  Future<void> _logConflict(DatabaseExecutor txn, _Group g, Map<String, Object?> res) async {
+    final server = (res['server'] is Map) ? (res['server'] as Map).cast<String, Object?>() : <String, Object?>{};
     Map<String, Object?>? local;
+    int? localVersion;
+    String? localChecksum;
     if (g.entity == 'setting') {
       final rows = await txn.query('settings', where: 'key = ?', whereArgs: [g.uid], limit: 1);
       if (rows.isNotEmpty) local = rows.first;
     } else {
       final table = kSyncedTables.firstWhere((t) => t.entity == g.entity).table;
       final rows = await txn.query(table, where: 'uid = ?', whereArgs: [g.uid], limit: 1);
-      if (rows.isNotEmpty) local = rows.first;
+      if (rows.isNotEmpty) {
+        local = rows.first;
+        localVersion = local['server_version'] as int?;
+        localChecksum = local['checksum'] as String?;
+      }
+    }
+    final conflictId = res['conflictId'] as String?;
+    if (conflictId != null && conflictId.isNotEmpty) {
+      final existing = await txn.query('sync_conflicts', where: 'conflict_id = ?', whereArgs: [conflictId], limit: 1);
+      if (existing.isNotEmpty) return;
     }
     await txn.insert('sync_conflicts', {
+      'conflict_id': conflictId ?? uuidV7(),
+      'reason': res['reason'] as String? ?? 'version_conflict',
+      'status': 'open',
       'entity': g.entity,
       'uid': g.uid,
+      'local_version': localVersion ?? 0,
+      'server_version': (server['version'] as num?)?.toInt() ?? 0,
+      'local_checksum': localChecksum ?? '',
+      'server_checksum': server['checksum'] as String? ?? '',
       'local_json': local == null ? null : jsonEncode(local),
       'server_json': jsonEncode(server),
       'created_at': clock(),
+      'reviewed': 0,
     });
   }
 
-  Future<void> _backoff(Database db, List<_Group> groups, {String? error}) async {
+  Future<void> _backoff(
+    Database db,
+    List<_Group> groups, {
+    String? error,
+    required bool isTransportError,
+  }) async {
     for (final g in groups) {
       final ids = g.ids;
+      final ph = List.filled(ids.length, '?').join(',');
       final attempts = ((g.latest['attempts'] as int?) ?? 0) + 1;
+      if (!isTransportError && attempts >= _maxNonNetworkAttempts) {
+        await db.rawUpdate(
+          "UPDATE sync_changes SET status = 'dead_letter', attempts = ?, dead_lettered_at = ?, last_error = COALESCE(?, last_error), worker_id = NULL, locked_at = NULL WHERE id IN ($ph)",
+          [attempts, clock(), error, ...ids],
+        );
+        continue;
+      }
       final baseMs = min(15 * 60 * 1000, 5000 * pow(2, min(attempts - 1, 10)).toInt());
       final delay = (baseMs * (0.7 + _jitter.nextDouble() * 0.6)).round();
       await db.rawUpdate(
-        'UPDATE sync_changes SET attempts = attempts + 1, next_attempt_at = ?, last_error = COALESCE(?, last_error) '
-        'WHERE id IN (${List.filled(ids.length, '?').join(',')})',
-        [clock() + delay, error, ...ids],
+        'UPDATE sync_changes SET attempts = ?, next_attempt_at = ?, last_error = COALESCE(?, last_error), worker_id = NULL, locked_at = NULL WHERE id IN ($ph)',
+        [attempts, clock() + delay, error, ...ids],
       );
     }
   }
@@ -616,15 +1047,80 @@ class SyncService with ChangeNotifier {
     return r.isEmpty ? null : r.first['id'] as int;
   }
 
-  /// Applies one server record locally. Local unsynced edits take precedence
-  /// (they are pushed next and the server arbitrates by version and time).
+  /// Adopts a server default category/account UID onto an unmodified local default
+  /// during second-device bootstrap so defaults share permanent UUID v7 instead of duplicating.
+  Future<List<Map<String, Object?>>> _findAdoptableLocalDefault(
+    DatabaseExecutor txn,
+    String entity,
+    String table,
+    Map<String, Object?> data,
+  ) async {
+    if (entity != 'account' && entity != 'category') return const [];
+    final name = (data['name'] as String?)?.trim() ?? '';
+    if (name.isEmpty) return const [];
+    if (entity == 'category') {
+      final type = (data['type'] as String?) ?? 'expense';
+      final match = await txn.query(
+        table,
+        columns: ['id', 'server_version', 'uid'],
+        where: 'LOWER(name) = ? AND type = ? AND is_default = 1 AND server_version = 0 AND last_synced_checksum IS NULL',
+        whereArgs: [name.toLowerCase(), type],
+        limit: 1,
+      );
+      if (match.isNotEmpty) {
+        final pending = Sqflite.firstIntValue(
+              await txn.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE entity = ? AND uid = ?", [entity, match.first['uid']]),
+            ) ??
+            0;
+        if (pending == 0) return match;
+      }
+      if (data['is_default'] == true) {
+        final sortOrder = (data['sort_order'] as num?)?.toInt();
+        if (sortOrder != null) {
+          final byOrder = await txn.query(
+            table,
+            columns: ['id', 'server_version', 'uid'],
+            where: 'type = ? AND sort_order = ? AND is_default = 1 AND server_version = 0 AND last_synced_checksum IS NULL',
+            whereArgs: [type, sortOrder],
+            limit: 1,
+          );
+          if (byOrder.isNotEmpty) {
+            final pending = Sqflite.firstIntValue(
+                  await txn.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE entity = ? AND uid = ?", [entity, byOrder.first['uid']]),
+                ) ??
+                0;
+            if (pending == 0) return byOrder;
+          }
+        }
+      }
+    } else if (entity == 'account') {
+      final match = await txn.query(
+        table,
+        columns: ['id', 'server_version', 'uid'],
+        where: 'LOWER(name) = ? AND server_version = 0 AND last_synced_checksum IS NULL',
+        whereArgs: [name.toLowerCase()],
+        limit: 1,
+      );
+      if (match.isNotEmpty) {
+        final pending = Sqflite.firstIntValue(
+              await txn.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE entity = ? AND uid = ?", [entity, match.first['uid']]),
+            ) ??
+            0;
+        if (pending == 0) return match;
+      }
+    }
+    return const [];
+  }
+
   Future<void> _applyRemote(DatabaseExecutor txn, Map<String, Object?> c, {bool skipIfPending = false}) async {
     final entity = '${c['entity']}';
     final uid = '${c['uid']}';
     final version = (c['version'] as num?)?.toInt() ?? 0;
+    final remoteChecksum = c['checksum'] as String?;
     if (skipIfPending) {
-      final pending = Sqflite.firstIntValue(await txn.rawQuery(
-              'SELECT COUNT(*) FROM sync_changes WHERE entity = ? AND uid = ?', [entity, uid])) ??
+      final pending = Sqflite.firstIntValue(
+            await txn.rawQuery('SELECT COUNT(*) FROM sync_changes WHERE entity = ? AND uid = ?', [entity, uid]),
+          ) ??
           0;
       if (pending > 0) return;
     }
@@ -633,24 +1129,50 @@ class SyncService with ChangeNotifier {
     if (entity == 'setting') {
       if (c['deleted'] == true || !kSyncedSettingKeys.contains(uid)) return;
       await txn.insert('settings', {'key': uid, 'value': '${data['value'] ?? ''}'}, conflictAlgorithm: ConflictAlgorithm.replace);
-      await _setVersion(txn, entity, uid, version);
+      await _setVersionAndChecksum(txn, entity, uid, version);
       return;
     }
     final spec = kSyncedTables.where((t) => t.entity == entity);
     if (spec.isEmpty) return;
     final table = spec.first.table;
-    final existing = await txn.query(table, columns: ['id', 'server_version'], where: 'uid = ?', whereArgs: [uid], limit: 1);
+    var existing = await txn.query(table, columns: ['id', 'server_version', 'checksum'], where: 'uid = ?', whereArgs: [uid], limit: 1);
 
     if (c['deleted'] == true) {
       if (existing.isEmpty) return;
+      final rowFull = await txn.query(table, where: 'uid = ?', whereArgs: [uid], limit: 1);
+      if (rowFull.isNotEmpty) {
+        await txn.insert(
+          'local_tombstones',
+          {
+            'entity': entity,
+            'uid': uid,
+            'local_id': rowFull.first['id'],
+            'version': version,
+            'checksum': remoteChecksum ?? rowFull.first['checksum'],
+            'snapshot_json': jsonEncode(rowFull.first),
+            'deleted_at': clock(),
+            'synced': 1,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
       try {
         await txn.delete(table, where: 'uid = ?', whereArgs: [uid]);
       } on DatabaseException {
-        // Still referenced locally (e.g. a category with expenses): keep it.
+        // Still referenced locally: preserve record until local references clear.
       }
       return;
     }
-    if (existing.isNotEmpty && ((existing.first['server_version'] as int?) ?? 0) >= version && version > 0) return;
+
+    var adoptedId = existing.isNotEmpty ? existing.first['id'] as int : null;
+    if (existing.isEmpty) {
+      final adopt = await _findAdoptableLocalDefault(txn, entity, table, data);
+      if (adopt.isNotEmpty) {
+        adoptedId = adopt.first['id'] as int;
+      }
+    } else if (((existing.first['server_version'] as int?) ?? 0) >= version && version > 0) {
+      return;
+    }
 
     Map<String, Object?> row;
     switch (entity) {
@@ -723,34 +1245,222 @@ class SyncService with ChangeNotifier {
       default:
         return;
     }
+
+    final computedSum = remoteChecksum ??
+        SyncChecksum.computeRecordChecksum(entity, {...data, 'uid': uid, 'is_deleted': false});
+    row['uid'] = uid;
     row['server_version'] = version;
-    if (existing.isNotEmpty) {
-      await txn.update(table, row, where: 'uid = ?', whereArgs: [uid]);
+    row['checksum'] = computedSum;
+    row['last_synced_checksum'] = computedSum;
+    row['is_deleted'] = 0;
+    row['deleted_at'] = null;
+
+    if (adoptedId != null) {
+      await txn.update(table, row, where: 'id = ?', whereArgs: [adoptedId]);
     } else {
-      await txn.insert(table, {...row, 'uid': uid});
+      await txn.insert(table, row);
     }
   }
 
-  /// A server record that can't be stored yet is kept, never dropped.
   Future<void> _unapplied(DatabaseExecutor txn, Map<String, Object?> c, String reason) async {
     await txn.insert('sync_conflicts', {
+      'conflict_id': uuidV7(),
+      'reason': 'unapplied_remote:$reason',
+      'status': 'open',
       'entity': '${c['entity']}',
       'uid': '${c['uid']}',
       'local_json': jsonEncode({'unapplied': reason}),
       'server_json': jsonEncode(c),
       'created_at': clock(),
+      'reviewed': 0,
     });
   }
 
-  /* ---------------------------------------------------------------- integrity */
+  /* ---------------------------------------------------------------- verification & reconciliation */
 
-  /// Compares every record on this phone with the server, by UID and version.
+  Future<List<Map<String, Object?>>> _collectLocalVerificationPayload(Database db) async {
+    final acctMap = <int, String>{};
+    for (final a in await db.query('accounts', columns: ['id', 'uid'])) {
+      if (a['uid'] is String) acctMap[a['id'] as int] = a['uid'] as String;
+    }
+    final catMap = <int, String>{};
+    for (final c in await db.query('categories', columns: ['id', 'uid'])) {
+      if (c['uid'] is String) catMap[c['id'] as int] = c['uid'] as String;
+    }
+
+    final pendingKeys = <String>{};
+    final failedKeys = <String>{};
+    for (final r in await db.query('sync_changes', columns: ['entity', 'uid', 'status'])) {
+      final k = '${r['entity']}:${r['uid']}';
+      final st = r['status'] as String?;
+      if (st == 'quarantined' || st == 'dead_letter') {
+        failedKeys.add(k);
+      } else {
+        pendingKeys.add(k);
+      }
+    }
+
+    final out = <Map<String, Object?>>[];
+    for (final t in kSyncedTables) {
+      for (final r in await db.query(t.table, where: 'COALESCE(is_deleted, 0) = 0')) {
+        final uid = r['uid'] as String?;
+        if (uid == null || uid.isEmpty) continue;
+        final checksum = SyncChecksum.computeRecordChecksum(
+          t.entity,
+          r,
+          accountUidById: acctMap,
+          categoryUidById: catMap,
+        );
+        final key = '${t.entity}:$uid';
+        out.add({
+          'entity': t.entity,
+          'uid': uid,
+          'version': (r['server_version'] as int?) ?? 0,
+          'serverVersion': (r['server_version'] as int?) ?? 0,
+          'checksum': checksum,
+          'lastSyncedChecksum': r['last_synced_checksum'],
+          'updatedAtMs': r['updated_at'] ?? r['created_at'] ?? 0,
+          'pending': pendingKeys.contains(key),
+          'failed': failedKeys.contains(key),
+          'deleted': false,
+        });
+      }
+    }
+    return out;
+  }
+
+  Future<bool> _verifyPersistedState(String baseUrl, String token) async {
+    final db = await DatabaseHelper.instance.database;
+    final payload = await _collectLocalVerificationPayload(db);
+    try {
+      final res = await _request('POST', '$baseUrl/api/sync/v2/verify', token, {'records': payload});
+      return res['fullyVerified'] == true;
+    } on _HttpFailure catch (f) {
+      // Allow inventory-only unit fakes (e.g. FakeV2Server without /verify endpoint) to return 404.
+      if (f.status == 404) return false;
+      rethrow;
+    }
+  }
+
   Future<IntegrityReport> integrityReport() async {
     final helper = DatabaseHelper.instance;
     final settings = await helper.getSettings();
     final token = settings.authToken;
     if (token == null || token.isEmpty) throw StateError('Sign in to verify sync.');
-    final baseUrl = settings.backendUrl.trim().replaceAll(RegExp(r'/+$'), '').replaceFirst(RegExp(r'/api$'), '');
+    final baseUrl = _cleanBaseUrl(settings.backendUrl);
+
+    final db = await helper.database;
+    final payload = await _collectLocalVerificationPayload(db);
+
+    try {
+      final verifyRes = await _request('POST', '$baseUrl/api/sync/v2/verify', token, {'records': payload});
+      final invRes = await _request('GET', '$baseUrl/api/sync/v2/inventory', token, null);
+      final missingOnServer = ((verifyRes['missingOnServer'] as List?) ?? const []).map((e) => '$e').toList();
+      final missingOnClient = ((verifyRes['missingOnClient'] as List?) ?? const []).map((e) => '$e').toList();
+      final versionMismatch = ((verifyRes['versionMismatch'] as List?) ?? const [])
+          .map((e) => e is Map ? '${e['key']}' : '$e')
+          .toList();
+      final checksumMismatch = ((verifyRes['checksumMismatch'] as List?) ?? const [])
+          .map((e) => e is Map ? '${e['key']}' : '$e')
+          .toList();
+      final relationshipErrors = ((verifyRes['relationshipErrors'] as List?) ?? const [])
+          .map((e) => e is Map ? '${e['key']}' : '$e')
+          .toList();
+      final duplicates = ((verifyRes['duplicates'] as List?) ?? const []).length;
+      final openConflicts = ((verifyRes['openConflicts'] as List?) ?? const []).length;
+
+      final pending = await helper.getPendingSyncCount();
+      final rejected = Sqflite.firstIntValue(
+            await db.rawQuery("SELECT COUNT(DISTINCT entity || ':' || uid) FROM sync_changes WHERE status = 'quarantined'"),
+          ) ??
+          0;
+      final deadLetter = await helper.getDeadLetterCount();
+      final quarantinedLocal = await helper.getQuarantinedCount();
+      final verified = (verifyRes['verifiedCount'] as num?)?.toInt() ?? 0;
+      final cloudActive = (verifyRes['cloudActiveCount'] as num?)?.toInt() ??
+          ((invRes['items'] as List?)?.where((i) => i is Map && i['deleted'] != true).length ?? 0);
+
+      final fullyVerified = verifyRes['fullyVerified'] == true &&
+          pending == 0 &&
+          rejected == 0 &&
+          deadLetter == 0 &&
+          quarantinedLocal == 0;
+      final lastSyncRaw = await helper.getSettingValue('sync_last_success_at');
+      final lastRecRaw = await helper.getSettingValue('sync_last_reconciliation_at');
+      DateTime? lastVerAt;
+      if (fullyVerified) {
+        lastVerAt = DateTime.fromMillisecondsSinceEpoch(clock());
+        await helper.setLocalMetaSetting('sync_last_verified_at', lastVerAt.toIso8601String());
+      } else {
+        final rawV = await helper.getSettingValue('sync_last_verified_at');
+        lastVerAt = rawV != null ? DateTime.tryParse(rawV) : null;
+      }
+
+      final mig = await HistoricalMigrationService.getLatestMigrationRun(db);
+      final report = IntegrityReport(
+        localRecords: payload.length,
+        serverRecords: cloudActive,
+        pending: pending,
+        failed: rejected,
+        deadLettered: deadLetter,
+        quarantinedLocal: quarantinedLocal,
+        verified: verified,
+        openConflicts: openConflicts,
+        missingOnServer: missingOnServer,
+        serverOnly: missingOnClient,
+        versionMismatch: versionMismatch,
+        checksumMismatch: checksumMismatch,
+        relationshipErrors: relationshipErrors,
+        duplicateUids: duplicates,
+        v1ClearAllPending: await helper.getSettingValue('sync_v1_pending_clear_all') == 'true',
+        phase: _computePhase(
+          isSyncing: _isSyncing,
+          pending: pending,
+          failed: rejected,
+          deadLetter: deadLetter,
+          quarantinedLocal: quarantinedLocal,
+          conflicts: openConflicts,
+          verifiedCount: verified,
+          totalLocal: payload.length,
+          missing: missingOnServer.length,
+          duplicates: duplicates,
+          lastSyncAt: lastSyncRaw != null ? DateTime.tryParse(lastSyncRaw) : null,
+          lastVerifiedAt: lastVerAt,
+        ),
+        lastSyncAt: lastSyncRaw != null ? DateTime.tryParse(lastSyncRaw) : null,
+        lastVerifiedAt: lastVerAt,
+        lastReconciledAt: lastRecRaw != null ? DateTime.tryParse(lastRecRaw) : null,
+        migrationStatus: mig?['status'] as String?,
+        migrationTotalIdentified: (mig?['total_identified'] as int?) ?? 0,
+        migrationMigratedCount: (mig?['migrated_count'] as int?) ?? verified,
+        migrationVerifiedCount: (mig?['verified_count'] as int?) ?? verified,
+        generatedAt: DateTime.fromMillisecondsSinceEpoch(clock()),
+      );
+      _status = _status.copyWith(
+        verifiedCount: verified,
+        totalLocalRecords: payload.length,
+        totalCloudRecords: cloudActive,
+        missingCount: missingOnServer.length,
+        duplicateCount: duplicates,
+        phase: report.phase,
+        lastVerifiedAt: lastVerAt,
+      );
+      notifyListeners();
+      return report;
+    } on _HttpFailure catch (f) {
+      if (f.status != 404) rethrow;
+      // Fallback to /inventory when talking to minimal test servers.
+      return _inventoryFallbackReport(baseUrl, token, payload);
+    }
+  }
+
+  Future<IntegrityReport> _inventoryFallbackReport(
+    String baseUrl,
+    String token,
+    List<Map<String, Object?>> payload,
+  ) async {
+    final helper = DatabaseHelper.instance;
+    final db = await helper.database;
     final res = await _request('GET', '$baseUrl/api/sync/v2/inventory', token, null);
     final server = <String, ({int version, bool deleted})>{};
     var serverDupes = 0;
@@ -763,59 +1473,230 @@ class SyncService with ChangeNotifier {
         server[key] = (version: (raw['version'] as num?)?.toInt() ?? 0, deleted: deleted);
       }
     }
-
-    final db = await helper.database;
-    final local = <String, int>{};
-    var localDupes = 0;
-    for (final t in kSyncedTables) {
-      for (final r in await db.query(t.table, columns: ['uid', 'server_version'])) {
-        final key = '${t.entity}:${r['uid']}';
-        if (local.containsKey(key)) localDupes++;
-        local[key] = (r['server_version'] as int?) ?? 0;
-      }
-    }
-    final pendingKeys = <String>{};
-    final failedKeys = <String>{};
-    for (final r in await db.query('sync_changes', columns: ['entity', 'uid', 'status'])) {
-      final key = '${r['entity']}:${r['uid']}';
-      (r['status'] == 'quarantined' ? failedKeys : pendingKeys).add(key);
-    }
-
     final missing = <String>[];
     final mismatch = <String>[];
     var verified = 0;
-    for (final e in local.entries) {
-      if (pendingKeys.contains(e.key) || failedKeys.contains(e.key)) continue;
-      final s = server[e.key];
+    for (final p in payload) {
+      if (p['pending'] == true || p['failed'] == true) continue;
+      final key = '${p['entity']}:${p['uid']}';
+      final s = server[key];
       if (s == null || s.deleted) {
-        missing.add(e.key);
-      } else if (s.version != e.value) {
-        mismatch.add(e.key);
+        missing.add(key);
+      } else if (s.version != (p['version'] as int)) {
+        mismatch.add(key);
       } else {
         verified++;
       }
     }
+    final localKeys = payload.map((e) => '${e['entity']}:${e['uid']}').toSet();
     final serverOnly = server.entries
-        .where((e) => !e.value.deleted && !e.key.startsWith('setting:') && !local.containsKey(e.key) && !pendingKeys.contains(e.key))
+        .where((e) => !e.value.deleted && !e.key.startsWith('setting:') && !localKeys.contains(e.key))
         .map((e) => e.key)
         .toList();
-
     return IntegrityReport(
-      localRecords: local.length,
+      localRecords: payload.length,
       serverRecords: server.values.where((v) => !v.deleted).length,
-      pending: pendingKeys.length,
-      failed: failedKeys.length,
+      pending: await helper.getPendingSyncCount(),
+      failed: Sqflite.firstIntValue(
+            await db.rawQuery("SELECT COUNT(DISTINCT entity || ':' || uid) FROM sync_changes WHERE status = 'quarantined'"),
+          ) ??
+          0,
       verified: verified,
       missingOnServer: missing,
       serverOnly: serverOnly,
       versionMismatch: mismatch,
-      duplicateUids: localDupes + serverDupes,
+      duplicateUids: serverDupes,
       v1ClearAllPending: await helper.getSettingValue('sync_v1_pending_clear_all') == 'true',
       generatedAt: DateTime.fromMillisecondsSinceEpoch(clock()),
     );
   }
 
-  /// Re-queues records the server is missing. Never deletes anything.
+  /// Phase 10: Independent bidirectional reconciliation with safe discrepancy auto-repair.
+  Future<Map<String, Object?>> reconcileWithCloud() async {
+    final helper = DatabaseHelper.instance;
+    final settings = await helper.getSettings();
+    final token = settings.authToken;
+    if (token == null || token.isEmpty) throw StateError('Sign in to reconcile with cloud.');
+    final baseUrl = _cleanBaseUrl(settings.backendUrl);
+    final db = await helper.database;
+
+    final records = await _collectLocalVerificationPayload(db);
+    // Attach full data for records that might participate in conflict comparison.
+    for (final rec in records) {
+      final ent = rec['entity'] as String;
+      final uid = rec['uid'] as String;
+      final table = kSyncedTables.firstWhere((t) => t.entity == ent).table;
+      final rows = await db.query(table, where: 'uid = ?', whereArgs: [uid], limit: 1);
+      if (rows.isNotEmpty) {
+        rec['data'] = await _toWire(db, ent, rows.first, (rec['updatedAtMs'] as int?) ?? clock());
+      }
+    }
+
+    final res = await _request('POST', '$baseUrl/api/sync/v2/reconcile', token, {'records': records});
+    final actions = (res['actions'] as Map?)?.cast<String, Object?>() ?? const {};
+    final counts = (res['counts'] as Map?)?.cast<String, Object?>() ?? const {};
+
+    await db.transaction((txn) async {
+      await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
+      try {
+        for (final raw in (actions['metadataRepairs'] as List? ?? const [])) {
+          if (raw is! Map) continue;
+          await _setVersionAndChecksum(
+            txn,
+            '${raw['entity']}',
+            '${raw['uid']}',
+            (raw['version'] as num?)?.toInt() ?? 0,
+            checksum: raw['checksum'] as String?,
+          );
+        }
+        for (final raw in (actions['pullUpdates'] as List? ?? const [])) {
+          if (raw is! Map) continue;
+          await _applyRemote(txn, raw.cast<String, Object?>(), skipIfPending: true);
+        }
+        for (final raw in (actions['deleteLocally'] as List? ?? const [])) {
+          if (raw is! Map) continue;
+          await _applyRemote(txn, {...raw.cast<String, Object?>(), 'deleted': true}, skipIfPending: true);
+        }
+      } finally {
+        await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+      }
+
+      for (final raw in (actions['pushRequired'] as List? ?? const [])) {
+        if (raw is! Map) continue;
+        final ent = '${raw['entity']}';
+        final uid = '${raw['uid']}';
+        final existing = Sqflite.firstIntValue(
+              await txn.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE entity = ? AND uid = ? AND status = 'pending'", [ent, uid]),
+            ) ??
+            0;
+        if (existing == 0) {
+          final table = kSyncedTables.firstWhere((t) => t.entity == ent).table;
+          final rows = await txn.query(table, columns: ['id'], where: 'uid = ?', whereArgs: [uid], limit: 1);
+          await txn.insert('sync_changes', {
+            'entity': ent,
+            'uid': uid,
+            'op': 'upsert',
+            'local_id': rows.isNotEmpty ? rows.first['id'] : null,
+            'mutation_id': uuidV7(),
+            'changed_at': clock(),
+          });
+        }
+      }
+
+      await txn.insert(
+        'reconciliation_history',
+        {
+          'reconciliation_id': '${res['reconciliationId'] ?? uuidV7()}',
+          'status': '${res['status'] ?? 'healthy'}',
+          'local_count': (counts['localRecords'] as num?)?.toInt() ?? records.length,
+          'cloud_count': (counts['cloudRecords'] as num?)?.toInt() ?? 0,
+          'verified_count': (counts['verifiedRecords'] as num?)?.toInt() ?? 0,
+          'missing_in_cloud_count': (counts['missingInCloud'] as num?)?.toInt() ?? 0,
+          'missing_locally_count': (counts['missingLocally'] as num?)?.toInt() ?? 0,
+          'version_mismatches_count': (counts['versionMismatches'] as num?)?.toInt() ?? 0,
+          'checksum_mismatches_count': (counts['checksumMismatches'] as num?)?.toInt() ?? 0,
+          'conflicts_count': (counts['openConflicts'] as num?)?.toInt() ?? 0,
+          'repaired_count': (counts['autoRepairedCount'] as num?)?.toInt() ?? 0,
+          'report_json': jsonEncode(res),
+          'created_at': clock(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+
+    await _syncOpenConflictsFromServer(baseUrl, token);
+    await helper.setLocalMetaSetting('sync_last_reconciliation_at', DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String());
+    await helper.setLocalMetaSetting('sync_last_reconciliation_status', '${res['status'] ?? 'healthy'}');
+    await refreshStatus();
+    if (((actions['pushRequired'] as List?) ?? const []).isNotEmpty) {
+      unawaited(flushPending(ignoreBackoff: true));
+    }
+    return res;
+  }
+
+  Future<void> _syncOpenConflictsFromServer(String baseUrl, String token) async {
+    try {
+      final res = await _request('GET', '$baseUrl/api/sync/v2/conflicts?status=open', token, null);
+      final list = (res['conflicts'] as List?) ?? const [];
+      final db = await DatabaseHelper.instance.database;
+      for (final raw in list) {
+        if (raw is! Map) continue;
+        final c = raw.cast<String, Object?>();
+        final cid = c['conflictId'] as String?;
+        if (cid == null) continue;
+        final existing = await db.query('sync_conflicts', where: 'conflict_id = ?', whereArgs: [cid], limit: 1);
+        if (existing.isEmpty) {
+          await db.insert('sync_conflicts', {
+            'conflict_id': cid,
+            'reason': '${c['reason'] ?? 'version_conflict'}',
+            'status': 'open',
+            'entity': '${c['entity']}',
+            'uid': '${c['uid']}',
+            'local_version': (c['localVersion'] as num?)?.toInt() ?? 0,
+            'server_version': (c['serverVersion'] as num?)?.toInt() ?? 0,
+            'local_checksum': '${c['localChecksum'] ?? ''}',
+            'server_checksum': '${c['serverChecksum'] ?? ''}',
+            'local_json': jsonEncode(c['localData'] ?? const {}),
+            'server_json': jsonEncode({'entity': c['entity'], 'uid': c['uid'], 'version': c['serverVersion'], 'checksum': c['serverChecksum'], 'deleted': c['serverDeleted'] == true, 'data': c['serverData'] ?? const {}}),
+            'created_at': clock(),
+            'reviewed': 0,
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<List<Map<String, dynamic>>> listOpenConflicts() async {
+    final db = await DatabaseHelper.instance.database;
+    return db.query('sync_conflicts', where: "status = 'open' AND reviewed = 0", orderBy: 'created_at DESC');
+  }
+
+  Future<void> resolveConflict(
+    String conflictId, {
+    required String strategy, // keep_local, keep_cloud, keep_both, merge
+    Map<String, Object?>? mergedData,
+    String? notes,
+  }) async {
+    final helper = DatabaseHelper.instance;
+    final settings = await helper.getSettings();
+    final token = settings.authToken;
+    if (token == null || token.isEmpty) throw StateError('Sign in to resolve conflicts.');
+    final baseUrl = _cleanBaseUrl(settings.backendUrl);
+
+    final res = await _request(
+      'POST',
+      '$baseUrl/api/sync/v2/conflicts/$conflictId/resolve',
+      token,
+      {
+        'strategy': strategy,
+        if (mergedData != null) 'mergedData': mergedData,
+        if (notes != null) 'resolutionNotes': notes,
+      },
+    );
+
+    final db = await helper.database;
+    await db.transaction((txn) async {
+      await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
+      try {
+        if (res['record'] is Map) {
+          await _applyRemote(txn, (res['record'] as Map).cast<String, Object?>());
+        }
+        if (res['duplicatedRecord'] is Map) {
+          await _applyRemote(txn, (res['duplicatedRecord'] as Map).cast<String, Object?>());
+        }
+        await txn.update(
+          'sync_conflicts',
+          {'status': 'resolved_$strategy', 'reviewed': 1, 'resolved_at': clock()},
+          where: 'conflict_id = ?',
+          whereArgs: [conflictId],
+        );
+      } finally {
+        await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+      }
+    });
+    await refreshStatus();
+  }
+
   Future<int> recoverMissing(IntegrityReport report) async {
     final db = await DatabaseHelper.instance.database;
     var n = 0;
@@ -826,17 +1707,16 @@ class SyncService with ChangeNotifier {
       final table = kSyncedTables.firstWhere((t) => t.entity == entity).table;
       final rows = await db.query(table, columns: ['id'], where: 'uid = ?', whereArgs: [uid], limit: 1);
       if (rows.isEmpty) continue;
-      // A missing record must be re-created: base it on version 0 again.
       await db.transaction((txn) async {
         await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
-        await txn.update(table, {'server_version': 0}, where: 'uid = ?', whereArgs: [uid]);
+        await txn.update(table, {'server_version': 0, 'last_synced_checksum': null}, where: 'uid = ?', whereArgs: [uid]);
         await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
         await txn.insert('sync_changes', {
           'entity': entity,
           'uid': uid,
           'op': 'upsert',
           'local_id': rows.first['id'],
-          'mutation_id': uuidV4(),
+          'mutation_id': uuidV7(),
           'changed_at': clock(),
         });
       });
@@ -846,10 +1726,12 @@ class SyncService with ChangeNotifier {
     return n;
   }
 
-  /// Puts records the server rejected back in the queue (after the user fixed them).
   Future<void> retryFailed() async {
     final db = await DatabaseHelper.instance.database;
-    await db.rawUpdate("UPDATE sync_changes SET status = 'pending', attempts = 0, next_attempt_at = 0 WHERE status = 'quarantined'");
+    await db.rawUpdate(
+      "UPDATE sync_changes SET status = 'pending', attempts = 0, next_attempt_at = 0, dead_lettered_at = NULL, worker_id = NULL, locked_at = NULL WHERE status IN ('quarantined', 'dead_letter', 'failed', 'retry')",
+    );
+    await refreshStatus();
     scheduleBackgroundPush(delay: const Duration(milliseconds: 300));
   }
 
@@ -860,6 +1742,7 @@ class SyncService with ChangeNotifier {
     String url,
     String token,
     Object? body, {
+    Map<String, String> extraHeaders = const {},
     Future<void> Function()? onTransportFailure,
   }) async {
     final uri = Uri.parse(url);
@@ -867,6 +1750,7 @@ class SyncService with ChangeNotifier {
       'Content-Type': 'application/json; charset=utf-8',
       'Accept': 'application/json',
       'Authorization': 'Bearer $token',
+      ...extraHeaders,
     };
     final encoded = body == null ? null : jsonEncode(body);
     ({int statusCode, String body}) res;
@@ -894,8 +1778,12 @@ class SyncService with ChangeNotifier {
     }
     if (res.statusCode < 200 || res.statusCode >= 300) {
       await onTransportFailure?.call();
-      throw _HttpFailure(res.statusCode,
-          res.statusCode >= 500 ? 'The server is waking up or unavailable. Will retry automatically.' : 'Server returned ${res.statusCode}. Will retry.');
+      throw _HttpFailure(
+        res.statusCode,
+        res.statusCode >= 500
+            ? 'The server is waking up or unavailable. Will retry automatically.'
+            : 'Server returned ${res.statusCode}. Will retry.',
+      );
     }
     try {
       final decoded = jsonDecode(res.body);

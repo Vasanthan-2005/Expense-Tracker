@@ -87,14 +87,15 @@ export async function getWorkspaceAnalytics({ workspaceId, startDate, endDate, y
   const effectiveStart = startDate || bounds.startDate;
   const effectiveEnd = endDate || bounds.endDate;
 
+  const activeFilter = { workspaceId, isDeleted: { $ne: true } };
   const [accounts, categories, expenses, incomes, transfers, settings, syncState] =
     await Promise.all([
-      Account.find({ workspaceId }).sort({ isDefault: -1, localId: 1 }).lean(),
-      Category.find({ workspaceId }).sort({ type: 1, sortOrder: 1, localId: 1 }).lean(),
-      Expense.find({ workspaceId }).sort({ date: -1, time: -1, localId: -1 }).lean(),
-      Income.find({ workspaceId }).sort({ date: -1, time: -1, localId: -1 }).lean(),
-      Transfer.find({ workspaceId }).sort({ date: -1, time: -1, localId: -1 }).lean(),
-      Setting.find({ workspaceId }).lean(),
+      Account.find(activeFilter).sort({ isDefault: -1, localId: 1 }).lean(),
+      Category.find(activeFilter).sort({ type: 1, sortOrder: 1, localId: 1 }).lean(),
+      Expense.find(activeFilter).sort({ date: -1, time: -1, localId: -1 }).lean(),
+      Income.find(activeFilter).sort({ date: -1, time: -1, localId: -1 }).lean(),
+      Transfer.find(activeFilter).sort({ date: -1, time: -1, localId: -1 }).lean(),
+      Setting.find(activeFilter).lean(),
       SyncState.findOne({ workspaceId }).lean(),
     ]);
 

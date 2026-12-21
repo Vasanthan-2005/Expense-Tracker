@@ -1,10 +1,15 @@
+import { env } from '../config/env.js';
 import { Account } from '../models/Account.js';
 import { Category } from '../models/Category.js';
 import { Expense } from '../models/Expense.js';
 import { Income } from '../models/Income.js';
-import { Transfer } from '../models/Transfer.js';
 import { Setting } from '../models/Setting.js';
 import { SyncState } from '../models/SyncState.js';
+import { SyncTombstone } from '../models/SyncTombstone.js';
+import { Transfer } from '../models/Transfer.js';
+import { computeRecordChecksum } from '../sync/checksum.js';
+import { isUuid, uuidv7 } from '../sync/uids.js';
+import { runInTransaction, sessionOpts } from '../utils/transaction.js';
 
 function num(val, fallback = 0) {
   if (val === null || val === undefined || val === '') return fallback;
@@ -110,50 +115,137 @@ export function normalizeTransferPayload(raw, fallbackLocalId) {
   };
 }
 
-export async function applySyncOperation(workspaceId, item) {
+const ENTITY_TO_MODEL = {
+  expense: Expense,
+  income: Income,
+  transfer: Transfer,
+  account: Account,
+  category: Category,
+  setting: Setting,
+};
+
+function resolveUid(raw, existingDoc) {
+  if (existingDoc?.uid && isUuid(existingDoc.uid)) return existingDoc.uid;
+  const candidate = raw?.uid ? String(raw.uid).trim().toLowerCase() : '';
+  return isUuid(candidate) ? candidate : uuidv7();
+}
+
+function retentionDate() {
+  return new Date(Date.now() + env.tombstoneRetentionDays * 86400_000);
+}
+
+async function softDeleteLegacy(Model, entity, workspaceId, filter, session) {
+  const opts = sessionOpts(session);
+  const existing = await Model.findOne({ workspaceId, ...filter, isDeleted: { $ne: true } }, null, opts).lean();
+  if (!existing) return false;
+  const now = new Date();
+  const uid = existing.uid || (entity === 'setting' ? existing.key : String(existing.localId || uuidv7()));
+  const nextVersion = (existing.version || 1) + 1;
+  await Model.updateOne(
+    { _id: existing._id },
+    {
+      $set: {
+        isDeleted: true,
+        deletedAt: now,
+        deletedBy: 'legacy_sync',
+        deletionReason: 'legacy_sync_delete',
+        retentionUntil: retentionDate(),
+        version: nextVersion,
+        syncUpdatedAt: now,
+      },
+    },
+    opts,
+  );
+  await SyncTombstone.findOneAndUpdate(
+    { workspaceId, entity, uid },
+    {
+      $set: {
+        workspaceId,
+        entity,
+        uid,
+        localId: existing.localId ?? null,
+        version: nextVersion,
+        checksum: existing.checksum || '',
+        deletedAt: now,
+        deletedBy: 'legacy_sync',
+        deletionReason: 'legacy_sync_delete',
+        retentionUntil: retentionDate(),
+        restoredAt: null,
+        syncUpdatedAt: now,
+        snapshot: existing,
+      },
+    },
+    sessionOpts(session, { upsert: true }),
+  );
+  return true;
+}
+
+async function safeUpsertLegacy(Model, entity, workspaceId, filter, doc, session) {
+  const opts = sessionOpts(session);
+  const existing = await Model.findOne({ workspaceId, ...filter }, null, opts).lean();
+  // Never let legacy v1 clobber a record managed or deleted by v2 sync.
+  if (existing?.isDeleted || existing?.lastMutationId) {
+    return;
+  }
+  const uid = entity === 'setting' ? undefined : resolveUid(doc, existing);
+  if (uid) {
+    const tomb = await SyncTombstone.findOne({ workspaceId, entity, uid, restoredAt: null }, null, opts).lean();
+    if (tomb) return;
+  }
+  const now = new Date();
+  const version = existing ? (existing.version || 1) + 1 : 1;
+  const fields = {
+    ...doc,
+    workspaceId,
+    ...(uid ? { uid } : {}),
+    isDeleted: false,
+    deletedAt: null,
+    deletedBy: null,
+    deletionReason: null,
+    version,
+    syncUpdatedAt: now,
+  };
+  fields.checksum = computeRecordChecksum(entity, fields);
+  await Model.findOneAndUpdate(
+    { workspaceId, ...filter },
+    { $set: fields },
+    sessionOpts(session, { upsert: true, returnDocument: 'after' }),
+  );
+}
+
+export async function applySyncOperation(workspaceId, item, session = null) {
   const { entityType, entityKey, operation, payload = {} } = item;
   const localId = nullableNum(payload?.id ?? payload?.localId ?? entityKey);
+  const opts = sessionOpts(session);
 
   switch (entityType) {
     case 'expense': {
       if (operation === 'delete') {
-        await Expense.deleteOne({ workspaceId, localId });
+        await softDeleteLegacy(Expense, 'expense', workspaceId, { localId }, session);
         return;
       }
       const doc = normalizeExpensePayload(payload, localId);
-      await Expense.findOneAndUpdate(
-        { workspaceId, localId: doc.localId },
-        { $set: { ...doc, workspaceId } },
-        { upsert: true, returnDocument: 'after' }
-      );
+      await safeUpsertLegacy(Expense, 'expense', workspaceId, { localId: doc.localId }, { ...doc, uid: payload?.uid }, session);
       return;
     }
 
     case 'income': {
       if (operation === 'delete') {
-        await Income.deleteOne({ workspaceId, localId });
+        await softDeleteLegacy(Income, 'income', workspaceId, { localId }, session);
         return;
       }
       const doc = normalizeIncomePayload(payload, localId);
-      await Income.findOneAndUpdate(
-        { workspaceId, localId: doc.localId },
-        { $set: { ...doc, workspaceId } },
-        { upsert: true, returnDocument: 'after' }
-      );
+      await safeUpsertLegacy(Income, 'income', workspaceId, { localId: doc.localId }, { ...doc, uid: payload?.uid }, session);
       return;
     }
 
     case 'transfer': {
       if (operation === 'delete') {
-        await Transfer.deleteOne({ workspaceId, localId });
+        await softDeleteLegacy(Transfer, 'transfer', workspaceId, { localId }, session);
         return;
       }
       const doc = normalizeTransferPayload(payload, localId);
-      await Transfer.findOneAndUpdate(
-        { workspaceId, localId: doc.localId },
-        { $set: { ...doc, workspaceId } },
-        { upsert: true, returnDocument: 'after' }
-      );
+      await safeUpsertLegacy(Transfer, 'transfer', workspaceId, { localId: doc.localId }, { ...doc, uid: payload?.uid }, session);
       return;
     }
 
@@ -161,43 +253,43 @@ export async function applySyncOperation(workspaceId, item) {
       if (operation === 'delete') {
         const fallbackId = nullableNum(payload?.fallback_account_id ?? payload?.fallbackAccountId);
         if (fallbackId != null && localId != null) {
-          await Promise.all([
-            Expense.updateMany({ workspaceId, accountId: localId }, { $set: { accountId: fallbackId } }),
-            Income.updateMany({ workspaceId, accountId: localId }, { $set: { accountId: fallbackId } }),
-            Transfer.deleteMany({ workspaceId, $or: [{ fromAccountId: localId }, { toAccountId: localId }] }),
-          ]);
+          await Expense.updateMany({ workspaceId, accountId: localId, isDeleted: { $ne: true } }, { $set: { accountId: fallbackId } }, opts);
+          await Income.updateMany({ workspaceId, accountId: localId, isDeleted: { $ne: true } }, { $set: { accountId: fallbackId } }, opts);
+          const trs = await Transfer.find({ workspaceId, $or: [{ fromAccountId: localId }, { toAccountId: localId }], isDeleted: { $ne: true } }, null, opts).lean();
+          for (const tr of trs) {
+            await softDeleteLegacy(Transfer, 'transfer', workspaceId, { _id: tr._id }, session);
+          }
         }
-        await Account.deleteOne({ workspaceId, localId });
+        await softDeleteLegacy(Account, 'account', workspaceId, { localId }, session);
         return;
       }
       if (operation === 'set_default') {
-        await Account.updateMany({ workspaceId }, { $set: { isDefault: false } });
+        await Account.updateMany({ workspaceId, isDeleted: { $ne: true } }, { $set: { isDefault: false } }, opts);
         await Account.updateOne(
-          { workspaceId, localId },
-          { $set: { isDefault: true, updatedAtMs: Date.now() } }
+          { workspaceId, localId, isDeleted: { $ne: true } },
+          { $set: { isDefault: true, updatedAtMs: Date.now(), syncUpdatedAt: new Date() } },
+          opts,
         );
         return;
       }
       if (operation === 'balance_mode') {
         const balanceMode = payload.balance_mode === 'monthly' ? 'monthly' : 'overall';
         await Account.updateOne(
-          { workspaceId, localId },
-          { $set: { balanceMode, updatedAtMs: Date.now() } }
+          { workspaceId, localId, isDeleted: { $ne: true } },
+          { $set: { balanceMode, updatedAtMs: Date.now(), syncUpdatedAt: new Date() } },
+          opts,
         );
         return;
       }
       const doc = normalizeAccountPayload(payload, localId);
       if (doc.isDefault) {
         await Account.updateMany(
-          { workspaceId, localId: { $ne: doc.localId } },
-          { $set: { isDefault: false } }
+          { workspaceId, localId: { $ne: doc.localId }, isDeleted: { $ne: true } },
+          { $set: { isDefault: false } },
+          opts,
         );
       }
-      await Account.findOneAndUpdate(
-        { workspaceId, localId: doc.localId },
-        { $set: { ...doc, workspaceId } },
-        { upsert: true, returnDocument: 'after' }
-      );
+      await safeUpsertLegacy(Account, 'account', workspaceId, { localId: doc.localId }, { ...doc, uid: payload?.uid }, session);
       return;
     }
 
@@ -207,43 +299,36 @@ export async function applySyncOperation(workspaceId, item) {
         const catType = payload?.category_type === 'income' ? 'income' : 'expense';
         if (fallbackId != null && localId != null) {
           if (catType === 'income') {
-            await Income.updateMany({ workspaceId, categoryId: localId }, { $set: { categoryId: fallbackId } });
+            await Income.updateMany({ workspaceId, categoryId: localId, isDeleted: { $ne: true } }, { $set: { categoryId: fallbackId } }, opts);
           } else {
-            await Expense.updateMany({ workspaceId, categoryId: localId }, { $set: { categoryId: fallbackId } });
+            await Expense.updateMany({ workspaceId, categoryId: localId, isDeleted: { $ne: true } }, { $set: { categoryId: fallbackId } }, opts);
           }
         }
-        await Category.deleteOne({ workspaceId, localId });
+        await softDeleteLegacy(Category, 'category', workspaceId, { localId }, session);
         return;
       }
       if (operation === 'budget') {
         const monthlyBudget = nullableNum(payload?.monthly_budget ?? payload?.monthlyBudget);
         await Category.updateOne(
-          { workspaceId, localId },
-          { $set: { monthlyBudget, updatedAtMs: Date.now() } }
+          { workspaceId, localId, isDeleted: { $ne: true } },
+          { $set: { monthlyBudget, updatedAtMs: Date.now(), syncUpdatedAt: new Date() } },
+          opts,
         );
         return;
       }
       if (operation === 'reorder') {
         const orders = Array.isArray(payload?.orders) ? payload.orders : [];
-        if (orders.length > 0) {
-          await Category.bulkWrite(
-            orders.map((o) => ({
-              updateOne: {
-                filter: { workspaceId, localId: num(o.id) },
-                update: { $set: { sortOrder: num(o.sort_order ?? o.sortOrder), updatedAtMs: Date.now() } },
-              },
-            })),
-            { ordered: false }
+        for (const o of orders) {
+          await Category.updateOne(
+            { workspaceId, localId: num(o.id), isDeleted: { $ne: true } },
+            { $set: { sortOrder: num(o.sort_order ?? o.sortOrder), updatedAtMs: Date.now(), syncUpdatedAt: new Date() } },
+            opts,
           );
         }
         return;
       }
       const doc = normalizeCategoryPayload(payload, localId);
-      await Category.findOneAndUpdate(
-        { workspaceId, localId: doc.localId },
-        { $set: { ...doc, workspaceId } },
-        { upsert: true, returnDocument: 'after' }
-      );
+      await safeUpsertLegacy(Category, 'category', workspaceId, { localId: doc.localId }, { ...doc, uid: payload?.uid }, session);
       return;
     }
 
@@ -251,28 +336,22 @@ export async function applySyncOperation(workspaceId, item) {
       const key = String(payload?.key ?? entityKey ?? '').trim();
       if (!key) return;
       if (operation === 'delete') {
-        await Setting.deleteOne({ workspaceId, key });
+        await softDeleteLegacy(Setting, 'setting', workspaceId, { key }, session);
         return;
       }
       const value = payload?.value != null ? String(payload.value) : '';
-      await Setting.findOneAndUpdate(
-        { workspaceId, key },
-        { $set: { workspaceId, key, value, updatedAtMs: Date.now() } },
-        { upsert: true, returnDocument: 'after' }
-      );
+      await safeUpsertLegacy(Setting, 'setting', workspaceId, { key }, { key, value, updatedAtMs: Date.now() }, session);
       return;
     }
 
     case 'workspace': {
       if (operation === 'clear_all') {
-        await Promise.all([
-          Expense.deleteMany({ workspaceId }),
-          Income.deleteMany({ workspaceId }),
-          Transfer.deleteMany({ workspaceId }),
-          Category.deleteMany({ workspaceId }),
-          Account.deleteMany({ workspaceId }),
-          Setting.deleteMany({ workspaceId }),
-        ]);
+        for (const [ent, Model] of Object.entries(ENTITY_TO_MODEL)) {
+          const docs = await Model.find({ workspaceId, isDeleted: { $ne: true } }, null, opts).lean();
+          for (const d of docs) {
+            await softDeleteLegacy(Model, ent, workspaceId, { _id: d._id }, session);
+          }
+        }
       }
       return;
     }
@@ -288,7 +367,7 @@ export async function processSyncBatch(workspaceId, items) {
 
   for (const item of items) {
     try {
-      await applySyncOperation(workspaceId, item);
+      await runInTransaction((session) => applySyncOperation(workspaceId, item, session));
       if (item.queueId !== undefined && item.queueId !== null) {
         processedQueueIds.push(item.queueId);
       }
@@ -314,7 +393,7 @@ export async function processSyncBatch(workspaceId, items) {
         totalItemsProcessed: processedQueueIds.length,
       },
     },
-    { upsert: true }
+    { upsert: true },
   );
 
   return { processedQueueIds, failed };
@@ -331,128 +410,68 @@ export async function processSnapshotSync(workspaceId, snapshot) {
     replaceAll = false,
   } = snapshot;
 
-  if (replaceAll) {
-    await applySyncOperation(workspaceId, { entityType: 'workspace', operation: 'clear_all' });
-  }
+  return runInTransaction(async (session) => {
+    if (replaceAll) {
+      await applySyncOperation(workspaceId, { entityType: 'workspace', operation: 'clear_all' }, session);
+    }
 
-  if (accounts.length > 0) {
-    await Account.bulkWrite(
-      accounts.map((raw) => {
-        const doc = normalizeAccountPayload(raw);
-        return {
-          updateOne: {
-            filter: { workspaceId, localId: doc.localId },
-            update: { $set: { ...doc, workspaceId } },
-            upsert: true,
-          },
-        };
-      }),
-      { ordered: false }
+    for (const raw of accounts) {
+      const doc = normalizeAccountPayload(raw);
+      await safeUpsertLegacy(Account, 'account', workspaceId, { localId: doc.localId }, { ...doc, uid: raw?.uid }, session);
+    }
+    for (const raw of categories) {
+      const doc = normalizeCategoryPayload(raw);
+      await safeUpsertLegacy(Category, 'category', workspaceId, { localId: doc.localId }, { ...doc, uid: raw?.uid }, session);
+    }
+    for (const raw of expenses) {
+      const doc = normalizeExpensePayload(raw);
+      await safeUpsertLegacy(Expense, 'expense', workspaceId, { localId: doc.localId }, { ...doc, uid: raw?.uid }, session);
+    }
+    for (const raw of incomes) {
+      const doc = normalizeIncomePayload(raw);
+      await safeUpsertLegacy(Income, 'income', workspaceId, { localId: doc.localId }, { ...doc, uid: raw?.uid }, session);
+    }
+    for (const raw of transfers) {
+      const doc = normalizeTransferPayload(raw);
+      await safeUpsertLegacy(Transfer, 'transfer', workspaceId, { localId: doc.localId }, { ...doc, uid: raw?.uid }, session);
+    }
+    for (const s of settings) {
+      await safeUpsertLegacy(
+        Setting,
+        'setting',
+        workspaceId,
+        { key: String(s.key) },
+        { key: String(s.key), value: String(s.value ?? ''), updatedAtMs: Date.now() },
+        session,
+      );
+    }
+
+    const totalSynced =
+      accounts.length +
+      categories.length +
+      expenses.length +
+      incomes.length +
+      transfers.length +
+      settings.length;
+
+    await SyncState.findOneAndUpdate(
+      { workspaceId },
+      {
+        $set: { lastPushAt: new Date(), lastClientPlatform: 'mobile' },
+        $inc: { totalBatchesProcessed: 1, totalItemsProcessed: totalSynced },
+      },
+      sessionOpts(session, { upsert: true }),
     );
-  }
 
-  if (categories.length > 0) {
-    await Category.bulkWrite(
-      categories.map((raw) => {
-        const doc = normalizeCategoryPayload(raw);
-        return {
-          updateOne: {
-            filter: { workspaceId, localId: doc.localId },
-            update: { $set: { ...doc, workspaceId } },
-            upsert: true,
-          },
-        };
-      }),
-      { ordered: false }
-    );
-  }
-
-  if (expenses.length > 0) {
-    await Expense.bulkWrite(
-      expenses.map((raw) => {
-        const doc = normalizeExpensePayload(raw);
-        return {
-          updateOne: {
-            filter: { workspaceId, localId: doc.localId },
-            update: { $set: { ...doc, workspaceId } },
-            upsert: true,
-          },
-        };
-      }),
-      { ordered: false }
-    );
-  }
-
-  if (incomes.length > 0) {
-    await Income.bulkWrite(
-      incomes.map((raw) => {
-        const doc = normalizeIncomePayload(raw);
-        return {
-          updateOne: {
-            filter: { workspaceId, localId: doc.localId },
-            update: { $set: { ...doc, workspaceId } },
-            upsert: true,
-          },
-        };
-      }),
-      { ordered: false }
-    );
-  }
-
-  if (transfers.length > 0) {
-    await Transfer.bulkWrite(
-      transfers.map((raw) => {
-        const doc = normalizeTransferPayload(raw);
-        return {
-          updateOne: {
-            filter: { workspaceId, localId: doc.localId },
-            update: { $set: { ...doc, workspaceId } },
-            upsert: true,
-          },
-        };
-      }),
-      { ordered: false }
-    );
-  }
-
-  if (settings.length > 0) {
-    await Setting.bulkWrite(
-      settings.map((s) => ({
-        updateOne: {
-          filter: { workspaceId, key: String(s.key) },
-          update: { $set: { workspaceId, key: String(s.key), value: String(s.value ?? ''), updatedAtMs: Date.now() } },
-          upsert: true,
-        },
-      })),
-      { ordered: false }
-    );
-  }
-
-  const totalSynced =
-    accounts.length +
-    categories.length +
-    expenses.length +
-    incomes.length +
-    transfers.length +
-    settings.length;
-
-  await SyncState.findOneAndUpdate(
-    { workspaceId },
-    {
-      $set: { lastPushAt: new Date(), lastClientPlatform: 'mobile' },
-      $inc: { totalBatchesProcessed: 1, totalItemsProcessed: totalSynced },
-    },
-    { upsert: true }
-  );
-
-  return {
-    counts: {
-      accounts: accounts.length,
-      categories: categories.length,
-      expenses: expenses.length,
-      incomes: incomes.length,
-      transfers: transfers.length,
-      settings: settings.length,
-    },
-  };
+    return {
+      counts: {
+        accounts: accounts.length,
+        categories: categories.length,
+        expenses: expenses.length,
+        incomes: incomes.length,
+        transfers: transfers.length,
+        settings: settings.length,
+      },
+    };
+  });
 }

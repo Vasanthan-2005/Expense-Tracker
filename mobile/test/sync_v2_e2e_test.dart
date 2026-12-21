@@ -70,7 +70,7 @@ Expense exp(int amount, int categoryId, int? accountId, String note) {
   return Expense(amountMinorUnits: amount, categoryId: categoryId, accountId: accountId, note: note, date: now, timeString: '12:30', createdAt: now, updatedAt: now);
 }
 
-/// Converts the current v10 database file back into a v9 (pre-sync-v2) database.
+/// Converts the current v11 database file back into a v9 (pre-sync-v2) database.
 Future<void> downgradeToV9(String path, List<Map<String, Object?>> legacyQueue) async {
   final db = await databaseFactoryFfi.openDatabase(path);
   for (final t in ['accounts', 'categories', 'expenses', 'incomes', 'transfers']) {
@@ -80,13 +80,22 @@ Future<void> downgradeToV9(String path, List<Map<String, Object?>> legacyQueue) 
     await db.execute('DROP INDEX IF EXISTS idx_${t}_uid');
     await db.execute('ALTER TABLE $t DROP COLUMN uid');
     await db.execute('ALTER TABLE $t DROP COLUMN server_version');
+    await db.execute('ALTER TABLE $t DROP COLUMN checksum');
+    await db.execute('ALTER TABLE $t DROP COLUMN last_synced_checksum');
+    await db.execute('ALTER TABLE $t DROP COLUMN is_deleted');
+    await db.execute('ALTER TABLE $t DROP COLUMN deleted_at');
   }
   await db.execute('DROP TRIGGER IF EXISTS sync_settings_ai');
   await db.execute('DROP TRIGGER IF EXISTS sync_settings_au');
   await db.execute('ALTER TABLE categories DROP COLUMN updated_at');
-  await db.execute('DROP TABLE sync_changes');
-  await db.execute('DROP TABLE sync_runtime');
-  await db.execute('DROP TABLE sync_conflicts');
+  await db.execute('DROP TABLE IF EXISTS sync_changes');
+  await db.execute('DROP TABLE IF EXISTS sync_runtime');
+  await db.execute('DROP TABLE IF EXISTS sync_conflicts');
+  await db.execute('DROP TABLE IF EXISTS local_tombstones');
+  await db.execute('DROP TABLE IF EXISTS quarantined_records');
+  await db.execute('DROP TABLE IF EXISTS migration_runs');
+  await db.execute('DROP TABLE IF EXISTS migration_items');
+  await db.execute('DROP TABLE IF EXISTS reconciliation_history');
   await db.delete('sync_queue');
   for (final row in legacyQueue) {
     await db.insert('sync_queue', row);
@@ -293,7 +302,15 @@ void main() {
     expect(onA['amount'], 46000, reason: 'edit from phone B reached phone A');
     final report = await SyncService.instance.integrityReport();
     expect(report.missingOnServer, isEmpty);
-    expect(report.healthy, isTrue);
+    expect(
+      report.healthy,
+      isTrue,
+      reason: 'local=${report.localRecords} srv=${report.serverRecords} ver=${report.verified} '
+          'pending=${report.pending} failed=${report.failed} dead=${report.deadLettered} quar=${report.quarantinedLocal} '
+          'conflicts=${report.openConflicts} missing=${report.missingOnServer} srvOnly=${report.serverOnly} '
+          'verMismatch=${report.versionMismatch} csumMismatch=${report.checksumMismatch} '
+          'relErr=${report.relationshipErrors} dupes=${report.duplicateUids}',
+    );
   });
 
   test('8. an account switch wipes only this phone, never the server', () async {

@@ -3,6 +3,8 @@ import { asyncHandler } from '../middleware/errorHandler.js';
 import { Account } from '../models/Account.js';
 import { Category } from '../models/Category.js';
 import { User } from '../models/User.js';
+import { recordAudit } from '../services/auditService.js';
+import { uuidv7 } from '../sync/uids.js';
 import { ensureSeededIfEmpty } from '../utils/defaults.js';
 import {
   hashPassword,
@@ -18,6 +20,7 @@ function serializeUser(user) {
     email: user.email,
     name: user.name || '',
     hasMigratedLocalData: Boolean(user.hasMigratedLocalData),
+    isActive: user.isActive !== false,
     lastLoginAt: user.lastLoginAt,
     createdAt: user.createdAt,
   };
@@ -53,17 +56,28 @@ export const registerUser = asyncHandler(async (req, res) => {
   }
 
   const user = await User.create({
-    userId: `usr_${crypto.randomUUID()}`,
+    userId: `usr_${uuidv7()}`,
     email,
     name,
     passwordHash: await hashPassword(password),
     hasMigratedLocalData: hasExistingData,
+    isActive: true,
     lastLoginAt: new Date(),
   });
 
   if (!hasExistingData) {
     await ensureSeededIfEmpty({ Account, Category }, user.userId);
   }
+
+  await recordAudit({
+    workspaceId: user.userId,
+    actorRole: 'user',
+    actorId: user.userId,
+    action: 'user_registered',
+    outcome: 'success',
+    req,
+    details: { hasExistingData },
+  });
 
   res.status(201).json({
     ok: true,
@@ -83,11 +97,41 @@ export const loginUser = asyncHandler(async (req, res) => {
   const user = await User.findOne({ email });
   const passwordOk = await verifyPassword(password, user ? user.passwordHash : await getDummyHash());
   if (!user || !passwordOk) {
+    await recordAudit({
+      workspaceId: user?.userId || null,
+      actorRole: 'anonymous',
+      actorId: email,
+      action: 'user_login',
+      outcome: 'failure',
+      req,
+      details: { reason: 'invalid_credentials' },
+    });
     return res.status(401).json({ ok: false, error: 'Invalid email or password.' });
+  }
+  if (user.isActive === false) {
+    await recordAudit({
+      workspaceId: user.userId,
+      actorRole: 'user',
+      actorId: user.userId,
+      action: 'user_login',
+      outcome: 'denied',
+      req,
+      details: { reason: 'account_disabled' },
+    });
+    return res.status(403).json({ ok: false, error: 'Account has been deactivated. Contact administrator.' });
   }
 
   user.lastLoginAt = new Date();
   await user.save();
+
+  await recordAudit({
+    workspaceId: user.userId,
+    actorRole: 'user',
+    actorId: user.userId,
+    action: 'user_login',
+    outcome: 'success',
+    req,
+  });
 
   res.json({
     ok: true,
@@ -104,6 +148,14 @@ export const resetWithMaster = asyncHandler(async (req, res) => {
   const newPassword = String(req.body?.newPassword || '');
 
   if (!verifyMasterCredentials(masterId, masterPassword)) {
+    await recordAudit({
+      actorRole: 'anonymous',
+      actorId: masterId.slice(0, 128),
+      action: 'user_reset_with_master',
+      outcome: 'failure',
+      req,
+      details: { reason: 'invalid_master_credentials' },
+    });
     return res.status(401).json({ ok: false, error: 'Invalid Master ID or Master Password.' });
   }
 
@@ -135,6 +187,16 @@ export const resetWithMaster = asyncHandler(async (req, res) => {
   user.tokenVersion = (user.tokenVersion || 0) + 1; // sign out every other device
   user.lastLoginAt = new Date();
   await user.save();
+
+  await recordAudit({
+    workspaceId: user.userId,
+    actorRole: 'user',
+    actorId: user.userId,
+    action: 'user_reset_with_master',
+    outcome: 'success',
+    req,
+    details: { emailChanged: Boolean(newEmailRaw) },
+  });
 
   res.json({
     ok: true,

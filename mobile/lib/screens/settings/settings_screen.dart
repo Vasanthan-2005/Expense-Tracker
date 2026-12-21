@@ -1861,9 +1861,12 @@ class _SettingsScreenState extends State<SettingsScreen>
                     const Divider(height: 1),
                     _ModernTile(
                       icon: Icons.fact_check_outlined,
-                      iconColor: syncStatus.failedCount > 0 ? theme.colorScheme.error : const Color(0xFF10B981),
-                      title: 'Verify Cloud Backup',
-                      subtitle: 'Check every record on this phone against the cloud',
+                      iconColor: syncStatus.failedCount > 0 || syncStatus.conflictCount > 0
+                          ? theme.colorScheme.error
+                          : const Color(0xFF10B981),
+                      title: 'Cloud Verification & Reconciliation',
+                      subtitle:
+                          '${syncStatus.statusText} (${syncStatus.completionPercent.toStringAsFixed(syncStatus.completionPercent == 100.0 || syncStatus.completionPercent == 0.0 ? 0 : 1)}%) · ${syncStatus.verifiedCount}/${syncStatus.totalLocalRecords} verified',
                       trailing: const Icon(Icons.chevron_right, size: 18, color: Colors.grey),
                       onTap: () => Navigator.push(
                         context,

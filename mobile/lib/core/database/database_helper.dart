@@ -13,6 +13,9 @@ import '../../models/account.dart';
 import '../../models/income.dart';
 import '../../models/transfer.dart';
 import '../../models/app_settings.dart';
+import '../../services/secure_credential_store.dart';
+import '../../sync/historical_migration.dart';
+import '../../sync/sync_checksum.dart';
 import '../../sync/sync_ids.dart';
 import '../../sync/sync_v2_schema.dart';
 
@@ -42,6 +45,10 @@ class DatabaseHelper {
     'sync_v2_bootstrapped',
     'sync_v1_pending_clear_all',
     'sync_last_success_at',
+    'sync_last_verified_at',
+    'sync_last_reconciliation_at',
+    'sync_last_reconciliation_status',
+    'sync_migration_run_id',
   };
 
   DatabaseHelper._internal();
@@ -99,7 +106,7 @@ class DatabaseHelper {
 
     return await openDatabase(
       dbPath,
-      version: 10,
+      version: 11,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
       onOpen: (db) async {
@@ -460,6 +467,8 @@ class DatabaseHelper {
       // Sync v2. Every existing record is queued so anything the old sync never
       // delivered (including rows it gave up on) is guaranteed to be uploaded.
       await applySyncV2Schema(db, enqueueExisting: true);
+    } else if (oldVersion < 11) {
+      await applySyncV2Schema(db, enqueueExisting: false);
     }
   }
 
@@ -752,16 +761,33 @@ class DatabaseHelper {
     return id;
   }
 
+  /// Strips immutable identity/creation metadata before SQL UPDATE so edits can
+  /// never reset `created_at`, regenerate `uid`, or overwrite `server_version`.
+  Map<String, dynamic> _sanitizeUpdateMap(Map<String, dynamic> raw, {bool includeUpdatedAt = false}) {
+    final copy = Map<String, dynamic>.from(raw)
+      ..remove('id')
+      ..remove('uid')
+      ..remove('created_at')
+      ..remove('server_version')
+      ..remove('checksum')
+      ..remove('last_synced_checksum');
+    if (includeUpdatedAt && copy['updated_at'] == null) {
+      copy['updated_at'] = DateTime.now().millisecondsSinceEpoch;
+    }
+    return copy;
+  }
+
   Future<int> updateAccount(Account account) async {
     final db = await database;
     if (account.id == null) return 0;
+    final updateData = _sanitizeUpdateMap(account.toMap(), includeUpdatedAt: true);
     final count = await db.transaction((txn) async {
       if (account.isDefault) {
         await txn.update('accounts', {'is_default': 0}, where: 'id != ?', whereArgs: [account.id]);
       }
       final updatedCount = await txn.update(
         'accounts',
-        account.toMap(),
+        updateData,
         where: 'id = ?',
         whereArgs: [account.id],
       );
@@ -813,7 +839,13 @@ class DatabaseHelper {
       await txn.update('expenses', {'account_id': fallbackId}, where: 'account_id = ?', whereArgs: [accountId]);
       // Reassign incomes to fallback
       await txn.update('incomes', {'account_id': fallbackId}, where: 'account_id = ?', whereArgs: [accountId]);
-      // Delete transfers involving this account
+      // Delete transfers involving this account (capture tombstones safely)
+      final trRows = await txn.query('transfers', where: 'from_account_id = ? OR to_account_id = ?', whereArgs: [accountId, accountId]);
+      for (final tr in trRows) {
+        if (tr['id'] is int) {
+          await _captureTombstoneSnapshot(txn, 'transfer', 'transfers', tr['id'] as int);
+        }
+      }
       await txn.delete('transfers', where: 'from_account_id = ? OR to_account_id = ?', whereArgs: [accountId, accountId]);
 
       // If deleted account was default, set fallback as default
@@ -829,6 +861,7 @@ class DatabaseHelper {
         );
       }
 
+      await _captureTombstoneSnapshot(txn, 'account', 'accounts', accountId);
       await txn.delete('accounts', where: 'id = ?', whereArgs: [accountId]);
       await _enqueueSync(
         txn,
@@ -1202,11 +1235,12 @@ class DatabaseHelper {
       targetAccountId = defaultAcc?.id ?? 1;
     }
     final expenseToUpdate = expense.copyWith(accountId: targetAccountId);
+    final updateData = _sanitizeUpdateMap(expenseToUpdate.toMap(), includeUpdatedAt: true);
 
     final count = await db.transaction((txn) async {
       final updatedCount = await txn.update(
         'expenses',
-        expenseToUpdate.toMap(),
+        updateData,
         where: 'id = ?',
         whereArgs: [expense.id],
       );
@@ -1228,6 +1262,7 @@ class DatabaseHelper {
   Future<int> deleteExpense(int id) async {
     final db = await database;
     final count = await db.transaction((txn) async {
+      await _captureTombstoneSnapshot(txn, 'expense', 'expenses', id);
       final deletedCount = await txn.delete(
         'expenses',
         where: 'id = ?',
@@ -1422,10 +1457,11 @@ class DatabaseHelper {
         }
       } catch (_) {}
     }
+    final updateData = _sanitizeUpdateMap(toUpdate.toMap(), includeUpdatedAt: true);
     final count = await db.transaction((txn) async {
       final updatedCount = await txn.update(
         'incomes',
-        toUpdate.toMap(),
+        updateData,
         where: 'id = ?',
         whereArgs: [toUpdate.id],
       );
@@ -1447,6 +1483,7 @@ class DatabaseHelper {
   Future<int> deleteIncome(int id) async {
     final db = await database;
     final count = await db.transaction((txn) async {
+      await _captureTombstoneSnapshot(txn, 'income', 'incomes', id);
       final deletedCount = await txn.delete(
         'incomes',
         where: 'id = ?',
@@ -1790,10 +1827,11 @@ class DatabaseHelper {
   Future<int> updateTransfer(Transfer transfer) async {
     final db = await database;
     if (transfer.id == null) return 0;
+    final updateData = _sanitizeUpdateMap(transfer.toMap(), includeUpdatedAt: true);
     final count = await db.transaction((txn) async {
       final updatedCount = await txn.update(
         'transfers',
-        transfer.toMap(),
+        updateData,
         where: 'id = ?',
         whereArgs: [transfer.id],
       );
@@ -1815,6 +1853,7 @@ class DatabaseHelper {
   Future<int> deleteTransfer(int id) async {
     final db = await database;
     final count = await db.transaction((txn) async {
+      await _captureTombstoneSnapshot(txn, 'transfer', 'transfers', id);
       final deletedCount = await txn.delete(
         'transfers',
         where: 'id = ?',
@@ -1985,10 +2024,11 @@ class DatabaseHelper {
   Future<int> updateCategory(Category category) async {
     final db = await database;
     if (category.id == null) return 0;
+    final updateData = _sanitizeUpdateMap(category.toMap(), includeUpdatedAt: true);
     final count = await db.transaction((txn) async {
       final updatedCount = await txn.update(
         'categories',
-        category.toMap(),
+        updateData,
         where: 'id = ?',
         whereArgs: [category.id],
       );
@@ -2050,7 +2090,8 @@ class DatabaseHelper {
         );
       }
 
-      // Delete the category
+      // Delete the category (after capturing recoverable tombstone snapshot)
+      await _captureTombstoneSnapshot(txn, 'category', 'categories', categoryId);
       await txn.delete(
         'categories',
         where: 'id = ?',
@@ -2336,8 +2377,27 @@ class DatabaseHelper {
     final db = await database;
     final maps = await db.query('settings');
     final Map<String, String> settingsMap = {};
+    final store = SecureCredentialStore.instance;
     for (final m in maps) {
-      settingsMap[m['key'] as String] = m['value'] as String;
+      final k = m['key'] as String;
+      final v = m['value'] as String;
+      if (SecureCredentialStore.sensitiveKeys.contains(k) ||
+          SecureCredentialStore.transientSecretKeys.contains(k)) {
+        // Migrate any legacy plaintext credential out of SQLite into encrypted store.
+        if (SecureCredentialStore.sensitiveKeys.contains(k) && v.isNotEmpty) {
+          final existing = await store.readSecret(k);
+          if (existing == null || existing.isEmpty) {
+            await store.writeSecret(k, v);
+          }
+        }
+        await db.delete('settings', where: 'key = ?', whereArgs: [k]);
+        continue;
+      }
+      settingsMap[k] = v;
+    }
+    final secToken = await store.readSecret('auth_token');
+    if (secToken != null && secToken.isNotEmpty) {
+      settingsMap['auth_token'] = secToken;
     }
     return AppSettings.fromMap(settingsMap);
   }
@@ -2367,6 +2427,21 @@ class DatabaseHelper {
 
   Future<String?> getSettingValue(String key) async {
     final db = await database;
+    if (SecureCredentialStore.sensitiveKeys.contains(key) ||
+        SecureCredentialStore.transientSecretKeys.contains(key)) {
+      final secret = await SecureCredentialStore.instance.readSecret(key);
+      if (secret != null && secret.isNotEmpty) return secret;
+      final rows = await db.query('settings', columns: ['value'], where: 'key = ?', whereArgs: [key], limit: 1);
+      if (rows.isNotEmpty) {
+        final legacyVal = rows.first['value'] as String?;
+        await db.delete('settings', where: 'key = ?', whereArgs: [key]);
+        if (legacyVal != null && legacyVal.isNotEmpty) {
+          await SecureCredentialStore.instance.writeSecret(key, legacyVal);
+          return legacyVal;
+        }
+      }
+      return secret;
+    }
     final rows = await db.query('settings', columns: ['value'], where: 'key = ?', whereArgs: [key], limit: 1);
     if (rows.isEmpty) return null;
     return rows.first['value'] as String?;
@@ -2374,6 +2449,12 @@ class DatabaseHelper {
 
   Future<void> setLocalMetaSetting(String key, String value) async {
     final db = await database;
+    if (SecureCredentialStore.sensitiveKeys.contains(key) ||
+        SecureCredentialStore.transientSecretKeys.contains(key)) {
+      await SecureCredentialStore.instance.writeSecret(key, value);
+      await db.delete('settings', where: 'key = ?', whereArgs: [key]);
+      return;
+    }
     await db.insert(
       'settings',
       {'key': key, 'value': value},
@@ -2441,9 +2522,84 @@ class DatabaseHelper {
   Future<int> getPendingSyncCount() async {
     final db = await database;
     final res = await db.rawQuery(
-      "SELECT COUNT(DISTINCT entity || ':' || uid) AS cnt FROM sync_changes WHERE status = 'pending'",
+      "SELECT COUNT(DISTINCT entity || ':' || uid) AS cnt FROM sync_changes WHERE status IN ('pending', 'processing', 'retry', 'failed')",
     );
     return Sqflite.firstIntValue(res) ?? 0;
+  }
+
+  Future<int> getFailedSyncCount() async {
+    final db = await database;
+    final res = await db.rawQuery(
+      "SELECT COUNT(DISTINCT entity || ':' || uid) AS cnt FROM sync_changes WHERE status IN ('failed', 'dead_letter')",
+    );
+    return Sqflite.firstIntValue(res) ?? 0;
+  }
+
+  Future<int> getDeadLetterCount() async {
+    final db = await database;
+    final res = await db.rawQuery(
+      "SELECT COUNT(*) FROM sync_changes WHERE status = 'dead_letter'",
+    );
+    return Sqflite.firstIntValue(res) ?? 0;
+  }
+
+  Future<int> getOpenConflictCount() async {
+    final db = await database;
+    final res = await db.rawQuery(
+      "SELECT COUNT(*) FROM sync_conflicts WHERE status = 'open' AND reviewed = 0",
+    );
+    return Sqflite.firstIntValue(res) ?? 0;
+  }
+
+  Future<int> getQuarantinedCount() async {
+    final db = await database;
+    final res = await db.rawQuery(
+      "SELECT COUNT(*) FROM quarantined_records WHERE status = 'quarantined'",
+    );
+    return Sqflite.firstIntValue(res) ?? 0;
+  }
+
+  Future<Map<String, int>> getLocalRecordCounts() async {
+    final db = await database;
+    final counts = <String, int>{};
+    var total = 0;
+    for (final t in kSyncedTables) {
+      final cnt = Sqflite.firstIntValue(
+            await db.rawQuery('SELECT COUNT(*) FROM ${t.table} WHERE COALESCE(is_deleted, 0) = 0'),
+          ) ??
+          0;
+      counts[t.entity] = cnt;
+      total += cnt;
+    }
+    counts['total'] = total;
+    return counts;
+  }
+
+  Future<void> _captureTombstoneSnapshot(
+    DatabaseExecutor txn,
+    String entity,
+    String table,
+    int id,
+  ) async {
+    final rows = await txn.query(table, where: 'id = ?', whereArgs: [id], limit: 1);
+    if (rows.isEmpty) return;
+    final row = rows.first;
+    final uid = row['uid'] as String?;
+    if (uid == null || uid.isEmpty) return;
+    await txn.insert(
+      'local_tombstones',
+      {
+        'entity': entity,
+        'uid': uid,
+        'local_id': id,
+        'version': (row['server_version'] as int?) ?? 0,
+        'checksum': row['checksum'],
+        'snapshot_json': jsonEncode(row),
+        'deleted_at': DateTime.now().millisecondsSinceEpoch,
+        'synced': 0,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   /// Deletes processed queue rows. When [sentVersions] (queue id -> updated_at at the
@@ -2535,77 +2691,125 @@ class DatabaseHelper {
 
     final db = await database;
     await db.transaction((txn) async {
-      // Clear existing
-      await txn.delete('expenses');
-      await txn.delete('incomes');
-      await txn.delete('transfers');
-      await txn.delete('categories');
-      await txn.delete('accounts');
-      await txn.delete('settings');
+      await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
+      try {
+        // Clear existing data tables without triggering stray delete events
+        await txn.delete('expenses');
+        await txn.delete('incomes');
+        await txn.delete('transfers');
+        await txn.delete('categories');
+        await txn.delete('accounts');
+        await txn.delete('sync_queue');
+        await txn.delete('sync_changes');
+        await txn.delete('sync_conflicts');
+        await txn.delete('local_tombstones');
 
-      // Insert accounts
-      if (data.containsKey('accounts')) {
-        final accountsList = List<Map<String, dynamic>>.from(data['accounts']);
-        for (final acc in accountsList) {
-          await txn.insert('accounts', acc, conflictAlgorithm: ConflictAlgorithm.replace);
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        // Insert accounts
+        if (data.containsKey('accounts')) {
+          final accountsList = List<Map<String, dynamic>>.from(data['accounts']);
+          for (final rawAcc in accountsList) {
+            final acc = Map<String, dynamic>.from(rawAcc);
+            if (!isUuid(acc['uid'] as String?)) {
+              acc['uid'] = uuidV7((acc['created_at'] as int?) ?? nowMs);
+            }
+            acc['server_version'] = 0;
+            acc['last_synced_checksum'] = null;
+            acc['is_deleted'] = acc['is_deleted'] ?? 0;
+            await txn.insert('accounts', acc, conflictAlgorithm: ConflictAlgorithm.replace);
+          }
+        } else {
+          for (final acc in Account.defaultAccounts) {
+            final map = Map<String, dynamic>.from(acc.toMap());
+            map['uid'] = uuidV7(nowMs);
+            map['server_version'] = 0;
+            await txn.insert('accounts', map, conflictAlgorithm: ConflictAlgorithm.replace);
+          }
         }
-      } else {
-        for (final acc in Account.defaultAccounts) {
-          await txn.insert('accounts', acc.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+
+        // Insert categories
+        final categoriesList = List<Map<String, dynamic>>.from(data['categories']);
+        for (final rawCat in categoriesList) {
+          final cat = Map<String, dynamic>.from(rawCat);
+          if (!isUuid(cat['uid'] as String?)) {
+            cat['uid'] = uuidV7((cat['created_at'] as int?) ?? nowMs);
+          }
+          cat['updated_at'] ??= cat['created_at'] ?? nowMs;
+          cat['server_version'] = 0;
+          cat['last_synced_checksum'] = null;
+          cat['is_deleted'] = cat['is_deleted'] ?? 0;
+          await txn.insert('categories', cat, conflictAlgorithm: ConflictAlgorithm.replace);
         }
-      }
 
-      // Insert categories
-      final categoriesList = List<Map<String, dynamic>>.from(data['categories']);
-      for (final cat in categoriesList) {
-        await txn.insert('categories', cat, conflictAlgorithm: ConflictAlgorithm.replace);
-      }
-
-      // Insert expenses
-      final expensesList = List<Map<String, dynamic>>.from(data['expenses']);
-      for (final exp in expensesList) {
-        await txn.insert('expenses', exp, conflictAlgorithm: ConflictAlgorithm.replace);
-      }
-
-      // Insert incomes
-      if (data.containsKey('incomes')) {
-        final incomesList = List<Map<String, dynamic>>.from(data['incomes']);
-        for (final inc in incomesList) {
-          await txn.insert('incomes', inc, conflictAlgorithm: ConflictAlgorithm.replace);
+        // Insert expenses
+        final expensesList = List<Map<String, dynamic>>.from(data['expenses']);
+        for (final rawExp in expensesList) {
+          final exp = Map<String, dynamic>.from(rawExp);
+          if (!isUuid(exp['uid'] as String?)) {
+            exp['uid'] = uuidV7((exp['created_at'] as int?) ?? nowMs);
+          }
+          exp['server_version'] = 0;
+          exp['last_synced_checksum'] = null;
+          exp['is_deleted'] = exp['is_deleted'] ?? 0;
+          await txn.insert('expenses', exp, conflictAlgorithm: ConflictAlgorithm.replace);
         }
-      }
 
-      // Insert transfers
-      if (data.containsKey('transfers')) {
-        final transfersList = List<Map<String, dynamic>>.from(data['transfers']);
-        for (final tr in transfersList) {
-          await txn.insert('transfers', tr, conflictAlgorithm: ConflictAlgorithm.replace);
+        // Insert incomes
+        if (data.containsKey('incomes')) {
+          final incomesList = List<Map<String, dynamic>>.from(data['incomes']);
+          for (final rawInc in incomesList) {
+            final inc = Map<String, dynamic>.from(rawInc);
+            if (!isUuid(inc['uid'] as String?)) {
+              inc['uid'] = uuidV7((inc['created_at'] as int?) ?? nowMs);
+            }
+            inc['server_version'] = 0;
+            inc['last_synced_checksum'] = null;
+            inc['is_deleted'] = inc['is_deleted'] ?? 0;
+            await txn.insert('incomes', inc, conflictAlgorithm: ConflictAlgorithm.replace);
+          }
         }
-      }
 
-      // Insert settings
-      if (data.containsKey('settings')) {
-        final settingsList = List<Map<String, dynamic>>.from(data['settings']);
-        for (final st in settingsList) {
-          await txn.insert('settings', st, conflictAlgorithm: ConflictAlgorithm.replace);
+        // Insert transfers
+        if (data.containsKey('transfers')) {
+          final transfersList = List<Map<String, dynamic>>.from(data['transfers']);
+          for (final rawTr in transfersList) {
+            final tr = Map<String, dynamic>.from(rawTr);
+            if (!isUuid(tr['uid'] as String?)) {
+              tr['uid'] = uuidV7((tr['created_at'] as int?) ?? nowMs);
+            }
+            tr['server_version'] = 0;
+            tr['last_synced_checksum'] = null;
+            tr['is_deleted'] = tr['is_deleted'] ?? 0;
+            await txn.insert('transfers', tr, conflictAlgorithm: ConflictAlgorithm.replace);
+          }
         }
-      }
 
-      // Replace pending sync outbox so restored backup pushes cleanly
-      await txn.delete('sync_queue');
-      await txn.insert(
-        'settings',
-        {'key': 'cloud_initial_sync_done', 'value': 'false'},
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-      await _enqueueSync(
-        txn,
-        entityType: 'workspace',
-        entityKey: 'clear_all',
-        operation: 'clear_all',
-        payload: {'reason': 'backup_restore'},
-      );
+        // Insert synced settings ONLY (preserve local-only auth/device keys)
+        if (data.containsKey('settings')) {
+          final settingsList = List<Map<String, dynamic>>.from(data['settings']);
+          for (final st in settingsList) {
+            final key = st['key'] as String?;
+            if (key != null && !_localOnlySettingKeys.contains(key)) {
+              await txn.insert('settings', st, conflictAlgorithm: ConflictAlgorithm.replace);
+            }
+          }
+        }
+
+        await txn.insert(
+          'settings',
+          {'key': 'cloud_initial_sync_done', 'value': 'false'},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        await txn.delete('settings', where: "key IN ('sync_v2_cursor', 'sync_v2_bootstrapped')");
+      } finally {
+        await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+      }
     });
+
+    await HistoricalMigrationService.scanAndPrepareMigration(
+      db,
+      queueUnsyncedDefaults: true,
+    );
     _notifySyncQueueChanged();
   }
 
@@ -2713,6 +2917,11 @@ class DatabaseHelper {
         if (!keepSession) {
           await txn.delete('sync_changes');
           await txn.delete('sync_conflicts');
+          await txn.delete('local_tombstones');
+          await txn.delete('quarantined_records');
+          await txn.delete('migration_runs');
+          await txn.delete('migration_items');
+          await txn.delete('reconciliation_history');
         }
 
         final defaultSettings = AppSettings();
@@ -2723,7 +2932,10 @@ class DatabaseHelper {
           await txn.insert('settings', row, conflictAlgorithm: ConflictAlgorithm.replace);
         }
         if (!keepSession) {
-          await txn.delete('settings', where: "key IN ('sync_v2_cursor', 'sync_v2_bootstrapped', 'sync_v1_pending_clear_all')");
+          await txn.delete(
+            'settings',
+            where: "key IN ('sync_v2_cursor', 'sync_v2_bootstrapped', 'sync_v1_pending_clear_all', 'sync_last_verified_at', 'sync_last_reconciliation_at', 'sync_last_reconciliation_status', 'sync_migration_run_id')",
+          );
         }
 
         for (final cat in [...Category.defaultCategories, ...Category.defaultIncomeCategories]) {
@@ -2733,14 +2945,19 @@ class DatabaseHelper {
           await txn.insert('accounts', acc.toMap());
         }
         if (!keepSession) {
-          // Triggers were off, so give the fresh defaults their deterministic UIDs.
-          for (final row in await txn.query('categories', columns: ['id'])) {
+          // Triggers were off, so assign permanent RFC 9562 UUID v7s and SHA-256 checksums.
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          for (final row in await txn.query('categories')) {
             final id = row['id'] as int;
-            await txn.update('categories', {'uid': id <= 13 ? defaultUid('category', id) : uuidV4()}, where: 'id = ?', whereArgs: [id]);
+            final uid = uuidV7((row['created_at'] as int?) ?? nowMs);
+            final sum = SyncChecksum.computeRecordChecksum('category', {...row, 'uid': uid});
+            await txn.update('categories', {'uid': uid, 'checksum': sum}, where: 'id = ?', whereArgs: [id]);
           }
-          for (final row in await txn.query('accounts', columns: ['id'])) {
+          for (final row in await txn.query('accounts')) {
             final id = row['id'] as int;
-            await txn.update('accounts', {'uid': id <= 4 ? defaultUid('account', id) : uuidV4()}, where: 'id = ?', whereArgs: [id]);
+            final uid = uuidV7((row['created_at'] as int?) ?? nowMs);
+            final sum = SyncChecksum.computeRecordChecksum('account', {...row, 'uid': uid});
+            await txn.update('accounts', {'uid': uid, 'checksum': sum}, where: 'id = ?', whereArgs: [id]);
           }
         }
         await txn.insert(
@@ -2752,6 +2969,9 @@ class DatabaseHelper {
         await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
       }
     });
+    if (!keepSession) {
+      await SecureCredentialStore.instance.clearAll();
+    }
     _notifySyncQueueChanged();
   }
 }
