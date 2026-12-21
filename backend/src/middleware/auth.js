@@ -26,18 +26,24 @@ function readWorkspaceParam(value) {
 }
 
 /**
- * Responds 503 immediately when MongoDB is not connected, instead of letting
- * Mongoose buffer the query and time out after several seconds.
+ * Responds 503 when MongoDB is unavailable. During an in-progress cold-start
+ * connect (`readyState === 2`), waits briefly so woken containers can serve the
+ * request cleanly instead of failing immediately with 503.
  */
-export function requireDatabase(_req, res, next) {
-  if (mongoose.connection.readyState !== 1) {
-    return res.status(503).json({
-      ok: false,
-      error: 'Database is temporarily unavailable. Please retry shortly.',
-    });
+export const requireDatabase = asyncHandler(async (_req, res, next) => {
+  if (mongoose.connection.readyState === 1) return next();
+  if (mongoose.connection.readyState === 2) {
+    const deadline = Date.now() + 8000;
+    while (mongoose.connection.readyState === 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (mongoose.connection.readyState === 1) return next();
   }
-  next();
-}
+  return res.status(503).json({
+    ok: false,
+    error: 'Database is temporarily unavailable. Please retry shortly.',
+  });
+});
 
 export const requireAuth = asyncHandler(async (req, res, next) => {
   const token = extractBearerToken(req);

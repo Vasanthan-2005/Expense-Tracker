@@ -4,6 +4,7 @@ import '../models/app_settings.dart';
 import '../core/database/database_helper.dart';
 import '../services/native_bubble_service.dart';
 import '../services/secure_credential_store.dart';
+import '../services/sync_service.dart';
 
 class SettingsProvider with ChangeNotifier {
   bool _isDisposed = false;
@@ -279,6 +280,7 @@ class SettingsProvider with ChangeNotifier {
     await db.setLocalMetaSetting('auth_email', email);
     await db.setLocalMetaSetting('auth_user_name', name);
     await SecureCredentialStore.instance.writeSecret('auth_token', token);
+    SyncService.instance.onSessionUpdated();
   }
 
   Future<void> clearUserSession() async {

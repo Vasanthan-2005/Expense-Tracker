@@ -25,7 +25,7 @@ export function createApp() {
         return callback(null, false);
       },
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Auth-Token'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Auth-Token', 'X-Idempotency-Key'],
       maxAge: 600,
     })
   );

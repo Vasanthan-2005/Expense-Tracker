@@ -462,43 +462,73 @@ class AuthService {
   }
 
   /// Called silently by SyncService if an existing offline user created credentials without internet.
-  Future<bool> completePendingRegistration(String baseUrl) async {
+  /// Returns `(done: true, statusCode: 200/201, message: null)` on success, or details explaining why it paused.
+  Future<({bool done, int? statusCode, bool authRejected, String? message})> completePendingRegistrationDetailed(
+    String baseUrl,
+  ) async {
     final db = DatabaseHelper.instance;
     final store = SecureCredentialStore.instance;
     final pendingSync = await db.getSettingValue('auth_pending_sync');
-    if (pendingSync != 'register') return true;
+    if (pendingSync != 'register') return (done: true, statusCode: 200, authRejected: false, message: null);
 
     final email = await db.getSettingValue('auth_email');
     final secret = (await store.readSecret('auth_pending_secret')) ??
         await db.getSettingValue('auth_pending_secret');
     final name = (await db.getSettingValue('auth_user_name')) ?? '';
     if (email == null || email.isEmpty || secret == null || secret.isEmpty) {
-      return false;
+      return (
+        done: false,
+        statusCode: 401,
+        authRejected: true,
+        message: 'Saved sign-in credentials are incomplete. Sign in again to finish syncing.',
+      );
     }
 
-    final res = await _postJson(
-      Uri.parse('$baseUrl/api/auth/register'),
-      {
-        'email': email,
-        'password': secret,
-        'name': name,
-        'hasExistingData': true,
-      },
-    );
-    final decoded = _tryDecode(res.body);
-    if (res.statusCode >= 200 && res.statusCode < 300 && decoded['ok'] == true) {
-      final user = decoded['user'] as Map<String, dynamic>;
-      final token = decoded['token'] as String? ?? '';
-      final userId = user['userId'] as String;
-      await db.setLocalMetaSetting('auth_user_id', userId);
-      await db.setLocalMetaSetting(_ownerKey, userId);
-      await store.writeSecret('auth_token', token);
-      await store.deleteSecret('auth_pending_secret');
-      await db.setLocalMetaSetting('auth_pending_sync', '');
-      return true;
+    try {
+      var res = await _postJson(
+        Uri.parse('$baseUrl/api/auth/register'),
+        {
+          'email': email,
+          'password': secret,
+          'name': name,
+          'hasExistingData': true,
+        },
+      );
+      // If registration already completed server-side during a prior timeout (HTTP 409),
+      // seamlessly sign in with the pending credentials to obtain the workspace & token.
+      if (res.statusCode == 409) {
+        res = await _postJson(
+          Uri.parse('$baseUrl/api/auth/login'),
+          {'email': email, 'password': secret},
+        );
+      }
+      final decoded = _tryDecode(res.body);
+      if (res.statusCode >= 200 && res.statusCode < 300 && decoded['ok'] == true) {
+        final user = decoded['user'] as Map<String, dynamic>;
+        final token = decoded['token'] as String? ?? '';
+        final userId = user['userId'] as String;
+        await db.setLocalMetaSetting('auth_user_id', userId);
+        await db.setLocalMetaSetting(_ownerKey, userId);
+        await store.writeSecret('auth_token', token);
+        await store.deleteSecret('auth_pending_secret');
+        await db.setLocalMetaSetting('auth_pending_sync', '');
+        return (done: true, statusCode: res.statusCode, authRejected: false, message: null);
+      }
+      final err = (decoded['error'] ?? 'Could not complete account setup (HTTP ${res.statusCode}).').toString();
+      final authRejected = res.statusCode == 400 || res.statusCode == 401 || res.statusCode == 403;
+      return (done: false, statusCode: res.statusCode, authRejected: authRejected, message: err);
+    } on TimeoutException {
+      return (done: false, statusCode: null, authRejected: false, message: 'Server timed out while completing registration.');
+    } on SocketException catch (e) {
+      return (done: false, statusCode: null, authRejected: false, message: 'Network unreachable: ${e.message}');
+    } catch (e) {
+      return (done: false, statusCode: null, authRejected: false, message: 'Could not complete registration: $e');
     }
+  }
 
-    return false;
+  Future<bool> completePendingRegistration(String baseUrl) async {
+    final r = await completePendingRegistrationDetailed(baseUrl);
+    return r.done;
   }
 
   /// Returns a blocking result when the local data belongs to another account and the
@@ -567,12 +597,12 @@ class AuthService {
     }
 
     final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 20);
+    client.connectionTimeout = const Duration(seconds: 25);
     try {
       final req = await client.postUrl(uri);
       req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
       req.add(utf8.encode(encoded));
-      final res = await req.close().timeout(const Duration(seconds: 45));
+      final res = await req.close().timeout(const Duration(seconds: 60));
       final body = await res.transform(utf8.decoder).join();
       return (statusCode: res.statusCode, body: body);
     } finally {

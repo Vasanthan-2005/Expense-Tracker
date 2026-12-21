@@ -31,6 +31,31 @@ enum SyncPhase {
   fullySynchronised,
 }
 
+/// Detailed outcome returned by [SyncService.flushPendingDetailed] so the UI can
+/// explain the exact reason sync paused (offline vs waking server vs expired session)
+/// instead of misleadingly saying "Offline" for every failure.
+class SyncPushOutcome {
+  final bool ok;
+  final bool isOffline;
+  final bool sessionExpired;
+  final bool serverWakingUp;
+  final bool cloudSyncDisabled;
+  final int remainingCount;
+  final int failedCount;
+  final String message;
+
+  const SyncPushOutcome({
+    required this.ok,
+    this.isOffline = false,
+    this.sessionExpired = false,
+    this.serverWakingUp = false,
+    this.cloudSyncDisabled = false,
+    this.remainingCount = 0,
+    this.failedCount = 0,
+    required this.message,
+  });
+}
+
 class SyncStatusInfo {
   final int pendingCount;
   final int failedCount;
@@ -128,9 +153,13 @@ class SyncStatusInfo {
       return 'Partially synchronised · $conflictCount conflict${conflictCount == 1 ? '' : 's'}';
     }
     if (pendingCount > 0) {
-      return waitingForNetwork
-          ? 'Pending · $pendingCount saved locally · waiting for connection'
-          : 'Pending · $pendingCount saved locally · waiting to sync';
+      if (waitingForNetwork) {
+        return 'Pending · $pendingCount saved locally · waiting for connection';
+      }
+      if (lastError != null && lastError!.isNotEmpty) {
+        return 'Pending · $pendingCount waiting · $lastError';
+      }
+      return 'Pending · $pendingCount saved locally · waiting to sync';
     }
     if (phase == SyncPhase.fullySynchronised) return 'Fully synchronised';
     if (lastSyncAt == null) return 'Pending · Not synced yet';
@@ -306,12 +335,24 @@ class SyncService with ChangeNotifier {
   bool _isStarted = false;
   bool _isSyncing = false;
   String? _rejectedAuthToken;
+  bool _missingToken = false;
+  bool _cloudSyncDisabled = false;
+  bool _serverWakingUp = false;
   SyncStatusInfo _status = const SyncStatusInfo();
 
   static const String sessionExpiredMessage =
-      'Your session has expired. Sign in again to resume cloud sync. Your data is safe on this phone.';
+      'Your session has expired or needs sign-in. Sign in again to resume cloud sync (local data is safe).';
 
-  bool get sessionExpired => _rejectedAuthToken != null;
+  bool get sessionExpired => _rejectedAuthToken != null || _missingToken;
+
+  void onSessionUpdated() {
+    _rejectedAuthToken = null;
+    _missingToken = false;
+    _serverWakingUp = false;
+    _status = _status.copyWith(sessionExpired: false, clearError: true);
+    notifyListeners();
+    scheduleBackgroundPush(delay: const Duration(milliseconds: 400));
+  }
   SyncStatusInfo get status => _status;
   int get pendingCount => _status.pendingCount;
   bool get isSyncing => _isSyncing;
@@ -347,6 +388,9 @@ class SyncService with ChangeNotifier {
     _isSyncing = false;
     _inflight = null;
     _rejectedAuthToken = null;
+    _missingToken = false;
+    _cloudSyncDisabled = false;
+    _serverWakingUp = false;
     _status = const SyncStatusInfo();
     DatabaseHelper.instance.onSyncQueueChanged = null;
   }
@@ -482,6 +526,166 @@ class SyncService with ChangeNotifier {
     }
   }
 
+  /// Runs a sync cycle and returns a structured, truthful outcome describing why sync
+  /// succeeded or paused (network offline vs waking server vs expired session vs disabled).
+  Future<SyncPushOutcome> flushPendingDetailed({bool ignoreBackoff = false}) async {
+    final ok = await flushPending(ignoreBackoff: ignoreBackoff);
+    final s = _status;
+    if (ok) {
+      return SyncPushOutcome(
+        ok: true,
+        remainingCount: s.pendingCount,
+        failedCount: s.failedCount,
+        message: s.pendingCount == 0
+            ? 'Cloud sync complete (${s.verifiedCount}/${s.totalLocalRecords} verified).'
+            : 'Uploaded batch (${s.pendingCount} item${s.pendingCount == 1 ? '' : 's'} remaining).',
+      );
+    }
+    if (_cloudSyncDisabled) {
+      return SyncPushOutcome(
+        ok: false,
+        cloudSyncDisabled: true,
+        remainingCount: s.pendingCount,
+        failedCount: s.failedCount,
+        message: 'Auto Background Sync is turned off. Turn it on to sync with the cloud.',
+      );
+    }
+    if (s.sessionExpired || _missingToken || _rejectedAuthToken != null) {
+      return SyncPushOutcome(
+        ok: false,
+        sessionExpired: true,
+        remainingCount: s.pendingCount,
+        failedCount: s.failedCount,
+        message: sessionExpiredMessage,
+      );
+    }
+    if (_serverWakingUp) {
+      return SyncPushOutcome(
+        ok: false,
+        serverWakingUp: true,
+        remainingCount: s.pendingCount,
+        failedCount: s.failedCount,
+        message: s.lastError ?? 'Server is waking up or connecting to database. Please retry in a few seconds.',
+      );
+    }
+    if (s.waitingForNetwork) {
+      return SyncPushOutcome(
+        ok: false,
+        isOffline: true,
+        remainingCount: s.pendingCount,
+        failedCount: s.failedCount,
+        message: s.lastError ?? 'Offline or server unreachable. Saved locally and will retry automatically.',
+      );
+    }
+    return SyncPushOutcome(
+      ok: false,
+      remainingCount: s.pendingCount,
+      failedCount: s.failedCount,
+      message: s.lastError ?? 'Sync paused with ${s.pendingCount} queued item${s.pendingCount == 1 ? '' : 's'}. Check Cloud Verification.',
+    );
+  }
+
+  /// Directly checks `/api/health` on [overrideUrl] or configured backend URL.
+  Future<({bool reachable, bool dbConnected, int? statusCode, String message})> checkServerConnection([
+    String? overrideUrl,
+  ]) async {
+    final settings = await DatabaseHelper.instance.getSettings();
+    final baseUrl = _cleanBaseUrl(overrideUrl ?? settings.backendUrl);
+    if (baseUrl.isEmpty) {
+      return (reachable: false, dbConnected: false, statusCode: null, message: 'Server URL is empty.');
+    }
+    final uri = Uri.parse('$baseUrl/api/health');
+    try {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
+      try {
+        final req = await client.getUrl(uri);
+        req.headers.set('Accept', 'application/json');
+        final resp = await req.close().timeout(const Duration(seconds: 45));
+        final body = await resp.transform(utf8.decoder).join();
+        Map<String, dynamic> decoded = const {};
+        try {
+          final parsed = jsonDecode(body);
+          if (parsed is Map<String, dynamic>) decoded = parsed;
+        } catch (_) {}
+        final db = decoded['database'];
+        final dbConnected = db is Map && db['connected'] == true;
+        final dbStatus = db is Map ? '${db['status'] ?? 'unknown'}' : 'unknown';
+        if (resp.statusCode == 200 && dbConnected) {
+          return (
+            reachable: true,
+            dbConnected: true,
+            statusCode: 200,
+            message: 'Connected! Server & MongoDB database are online and ready.',
+          );
+        }
+        return (
+          reachable: true,
+          dbConnected: false,
+          statusCode: resp.statusCode,
+          message: resp.statusCode == 200
+              ? 'Server is awake, database is $dbStatus (waiting to finish connecting).'
+              : 'Server answered HTTP ${resp.statusCode}.',
+        );
+      } finally {
+        client.close(force: true);
+      }
+    } on TimeoutException {
+      return (
+        reachable: false,
+        dbConnected: false,
+        statusCode: null,
+        message: 'Server timed out waking up. Wait a moment and tap Test again.',
+      );
+    } on HandshakeException catch (e) {
+      return (
+        reachable: false,
+        dbConnected: false,
+        statusCode: null,
+        message: 'HTTPS/TLS handshake failed: ${e.message}',
+      );
+    } on SocketException catch (e) {
+      return (
+        reachable: false,
+        dbConnected: false,
+        statusCode: null,
+        message: 'Cannot reach server: ${e.message}',
+      );
+    } catch (e) {
+      return (
+        reachable: false,
+        dbConnected: false,
+        statusCode: null,
+        message: 'Connection error: $e',
+      );
+    }
+  }
+
+  Future<bool> _waitForDatabaseReady(String baseUrl, {Duration maxWait = const Duration(seconds: 35)}) async {
+    if (customHttp != null) return false;
+    final deadline = DateTime.now().add(maxWait);
+    while (DateTime.now().isBefore(deadline)) {
+      try {
+        final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+        try {
+          final req = await client.getUrl(Uri.parse('$baseUrl/api/health'));
+          req.headers.set('Accept', 'application/json');
+          final resp = await req.close().timeout(const Duration(seconds: 20));
+          final body = await resp.transform(utf8.decoder).join();
+          if (resp.statusCode == 200) {
+            final parsed = jsonDecode(body);
+            if (parsed is Map && parsed['database'] is Map && parsed['database']['connected'] == true) {
+              return true;
+            }
+          }
+        } finally {
+          client.close(force: true);
+        }
+      } catch (_) {}
+      await Future.delayed(const Duration(seconds: 3));
+    }
+    return false;
+  }
+
   Future<bool> _flush(bool ignoreBackoff) async {
     _isSyncing = true;
     _status = _status.copyWith(isSyncing: true, phase: SyncPhase.synchronising);
@@ -490,7 +694,7 @@ class SyncService with ChangeNotifier {
     try {
       ok = await _runCycle(ignoreBackoff: ignoreBackoff);
     } catch (e) {
-      _status = _status.copyWith(lastError: 'Sync paused: $e');
+      _status = _status.copyWith(lastError: 'Sync paused: $e', waitingForNetwork: false);
     } finally {
       _isSyncing = false;
       _status = _status.copyWith(isSyncing: false);
@@ -505,23 +709,76 @@ class SyncService with ChangeNotifier {
   Future<bool> _runCycle({required bool ignoreBackoff}) async {
     final helper = DatabaseHelper.instance;
     var settings = await helper.getSettings();
-    if (!settings.isCloudSyncEnabled || settings.backendUrl.trim().isEmpty || !settings.isAuthenticated) {
+    if (!settings.isCloudSyncEnabled) {
+      _cloudSyncDisabled = true;
+      _serverWakingUp = false;
+      _status = _status.copyWith(
+        lastError: 'Auto Background Sync is turned off.',
+        waitingForNetwork: false,
+      );
+      return false;
+    }
+    _cloudSyncDisabled = false;
+    _serverWakingUp = false;
+
+    if (settings.backendUrl.trim().isEmpty) {
+      _status = _status.copyWith(
+        lastError: 'Backend API Server URL is empty.',
+        waitingForNetwork: false,
+      );
+      return false;
+    }
+    if (!settings.isAuthenticated) {
+      _missingToken = true;
+      _status = _status.copyWith(
+        sessionExpired: true,
+        waitingForNetwork: false,
+        lastError: sessionExpiredMessage,
+      );
       return false;
     }
     final baseUrl = _cleanBaseUrl(settings.backendUrl);
 
     if (await helper.getSettingValue('auth_pending_sync') == 'register') {
-      final regOk = await AuthService.instance.completePendingRegistration(baseUrl);
-      if (!regOk) {
-        _status = _status.copyWith(lastError: 'Waiting to finish creating your account on the server');
+      var reg = await AuthService.instance.completePendingRegistrationDetailed(baseUrl);
+      if (!reg.done && ignoreBackoff && reg.statusCode != null && reg.statusCode! >= 500) {
+        if (await _waitForDatabaseReady(baseUrl)) {
+          reg = await AuthService.instance.completePendingRegistrationDetailed(baseUrl);
+        }
+      }
+      if (!reg.done) {
+        final waking = reg.statusCode != null && reg.statusCode! >= 500;
+        _serverWakingUp = waking;
+        if (reg.authRejected) _missingToken = true;
+        _status = _status.copyWith(
+          sessionExpired: reg.authRejected,
+          waitingForNetwork: reg.statusCode == null,
+          lastError: reg.message ?? 'Waiting to finish setting up your cloud account.',
+        );
         return false;
       }
       settings = await helper.getSettings();
     }
 
     final token = settings.authToken;
-    if (token == null || token.isEmpty) return false;
-    if (token == _rejectedAuthToken) return false;
+    if (token == null || token.isEmpty) {
+      _missingToken = true;
+      _status = _status.copyWith(
+        sessionExpired: true,
+        waitingForNetwork: false,
+        lastError: sessionExpiredMessage,
+      );
+      return false;
+    }
+    _missingToken = false;
+    if (token == _rejectedAuthToken) {
+      _status = _status.copyWith(
+        sessionExpired: true,
+        waitingForNetwork: false,
+        lastError: sessionExpiredMessage,
+      );
+      return false;
+    }
     _rejectedAuthToken = null;
 
     final db = await helper.database;
@@ -531,45 +788,64 @@ class SyncService with ChangeNotifier {
       [clock() - _staleLockMs],
     );
 
-    try {
-      await HistoricalMigrationService.ensureReferencedEntitiesQueued(db);
-      final bootstrapped = await helper.getSettingValue('sync_v2_bootstrapped') == 'true';
-      if (!bootstrapped) {
-        final legacyCount = Sqflite.firstIntValue(
-              await db.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE legacy = 1 AND status = 'pending'"),
-            ) ??
-            0;
-        if (legacyCount > 0 && !await _pushAll(baseUrl, token, ignoreBackoff: true)) return false;
-        if (!await _pullAll(baseUrl, token)) return false;
-        await helper.setLocalMetaSetting('sync_v2_bootstrapped', 'true');
-      }
+    var waitedForWarmup = false;
+    while (true) {
+      try {
+        await HistoricalMigrationService.ensureReferencedEntitiesQueued(db);
+        final bootstrapped = await helper.getSettingValue('sync_v2_bootstrapped') == 'true';
+        if (!bootstrapped) {
+          final legacyCount = Sqflite.firstIntValue(
+                await db.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE legacy = 1 AND status = 'pending'"),
+              ) ??
+              0;
+          if (legacyCount > 0 && !await _pushAll(baseUrl, token, ignoreBackoff: true)) return false;
+          if (!await _pullAll(baseUrl, token)) return false;
+          await helper.setLocalMetaSetting('sync_v2_bootstrapped', 'true');
+        }
 
-      final pushed = await _pushAll(baseUrl, token, ignoreBackoff: ignoreBackoff);
-      final pulled = await _pullAll(baseUrl, token);
+        final pushed = await _pushAll(baseUrl, token, ignoreBackoff: ignoreBackoff);
+        final pulled = await _pullAll(baseUrl, token);
 
-      if (pushed && pulled) {
-        final verified = await _verifyPersistedState(baseUrl, token);
-        await helper.setLocalMetaSetting(
-          'sync_last_success_at',
-          DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String(),
-        );
-        if (verified) {
+        if (pushed && pulled) {
+          final verified = await _verifyPersistedState(baseUrl, token);
           await helper.setLocalMetaSetting(
-            'sync_last_verified_at',
+            'sync_last_success_at',
             DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String(),
           );
+          if (verified) {
+            await helper.setLocalMetaSetting(
+              'sync_last_verified_at',
+              DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String(),
+            );
+          }
+          _serverWakingUp = false;
+          _status = _status.copyWith(clearError: true, waitingForNetwork: false);
         }
-        _status = _status.copyWith(clearError: true, waitingForNetwork: false);
+        return pushed && pulled;
+      } on _HttpFailure catch (f) {
+        final isWaking = f.status == 502 || f.status == 503 || f.status == 504;
+        if (isWaking && ignoreBackoff && !waitedForWarmup && customHttp == null) {
+          waitedForWarmup = true;
+          if (await _waitForDatabaseReady(baseUrl)) {
+            continue;
+          }
+        }
+        if (f.status == 401) {
+          _rejectedAuthToken = token;
+          _status = _status.copyWith(
+            lastError: sessionExpiredMessage,
+            sessionExpired: true,
+            waitingForNetwork: false,
+          );
+        } else {
+          _serverWakingUp = isWaking;
+          _status = _status.copyWith(
+            lastError: f.message,
+            waitingForNetwork: f.status == null,
+          );
+        }
+        return false;
       }
-      return pushed && pulled;
-    } on _HttpFailure catch (f) {
-      if (f.status == 401) {
-        _rejectedAuthToken = token;
-        _status = _status.copyWith(lastError: sessionExpiredMessage, sessionExpired: true);
-      } else {
-        _status = _status.copyWith(lastError: f.message, waitingForNetwork: f.status == null);
-      }
-      return false;
     }
   }
 
@@ -636,6 +912,64 @@ class SyncService with ChangeNotifier {
 
   /* ---------------------------------------------------------------- push */
 
+  static const Map<String, int> _entityPushOrder = {
+    'account': 0,
+    'category': 1,
+    'expense': 2,
+    'income': 3,
+    'transfer': 4,
+    'setting': 5,
+  };
+
+  static final RegExp _missingRefRe = RegExp(
+    r'(category_uid|account_uid|from_account_uid|to_account_uid)\s+([0-9a-fA-F-]{36})\s+has not been synced yet',
+  );
+
+  Future<bool> _tryEnqueueMissingParentRef(Database db, String errorMsg) async {
+    final m = _missingRefRe.firstMatch(errorMsg);
+    if (m == null) return false;
+    final field = m.group(1)!;
+    final uid = m.group(2)!;
+    final entity = field == 'category_uid' ? 'category' : 'account';
+    final table = entity == 'category' ? 'categories' : 'accounts';
+    final rows = await db.query(table, columns: ['id', 'updated_at', 'created_at', 'server_version'], where: 'uid = ? AND COALESCE(is_deleted, 0) = 0', whereArgs: [uid], limit: 1);
+    if (rows.isEmpty) return false;
+
+    final existing = Sqflite.firstIntValue(
+          await db.rawQuery(
+            "SELECT COUNT(*) FROM sync_changes WHERE entity = ? AND uid = ? AND op = 'upsert' AND status IN ('pending', 'retry')",
+            [entity, uid],
+          ),
+        ) ??
+        0;
+    if (existing > 0) {
+      await db.rawUpdate(
+        "UPDATE sync_changes SET status = 'pending', next_attempt_at = 0 WHERE entity = ? AND uid = ? AND op = 'upsert'",
+        [entity, uid],
+      );
+      return true;
+    }
+
+    await db.transaction((txn) async {
+      await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
+      try {
+        await txn.update(table, {'server_version': 0, 'last_synced_checksum': null}, where: 'uid = ?', whereArgs: [uid]);
+      } finally {
+        await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+      }
+      await txn.insert('sync_changes', {
+        'entity': entity,
+        'uid': uid,
+        'op': 'upsert',
+        'local_id': rows.first['id'],
+        'mutation_id': uuidV7(),
+        'changed_at': (rows.first['updated_at'] as int?) ?? (rows.first['created_at'] as int?) ?? clock(),
+        'legacy': 1,
+      });
+    });
+    return true;
+  }
+
   Future<bool> _pushAll(String baseUrl, String token, {required bool ignoreBackoff}) async {
     final db = await DatabaseHelper.instance.database;
     final workerId = uuidV7();
@@ -663,7 +997,15 @@ class SyncService with ChangeNotifier {
       for (final r in rows) {
         groups.putIfAbsent('${r['entity']}|${r['uid']}', () => _Group(r['entity'] as String, r['uid'] as String)).rows.add(r);
       }
-      final ordered = groups.values.toList()..sort((a, b) => a.firstId.compareTo(b.firstId));
+      final ordered = groups.values.toList()
+        ..sort((a, b) {
+          final eo = (_entityPushOrder[a.entity] ?? 99).compareTo(_entityPushOrder[b.entity] ?? 99);
+          if (eo != 0) return eo;
+          final ad = a.latest['op'] == 'delete' ? 1 : 0;
+          final bd = b.latest['op'] == 'delete' ? 1 : 0;
+          if (ad != bd) return ad.compareTo(bd);
+          return a.firstId.compareTo(b.firstId);
+        });
       final batch = ordered.take(_pushBatch).toList();
 
       final claimIds = batch.expand((g) => g.ids).toList();
@@ -697,6 +1039,8 @@ class SyncService with ChangeNotifier {
         final results = (res['results'] as List?) ?? const [];
         final seen = <String>{};
         var resolved = 0;
+        var enqueuedParent = false;
+        String? firstRetryError;
         for (final raw in results) {
           if (raw is! Map) continue;
           final r = raw.cast<String, Object?>();
@@ -705,8 +1049,15 @@ class SyncService with ChangeNotifier {
           final g = byMutation[mutId];
           if (g == null) continue;
           seen.add(mutId);
-          if (r['status'] == 'applied' || r['status'] == 'conflict' || r['status'] == 'rejected') {
+          final st = r['status'];
+          if (st == 'applied' || st == 'conflict' || st == 'rejected') {
             resolved++;
+          } else if (st == 'retry') {
+            final err = '${r['error'] ?? ''}';
+            firstRetryError ??= err.isNotEmpty ? err : null;
+            if (err.isNotEmpty && await _tryEnqueueMissingParentRef(db, err)) {
+              enqueuedParent = true;
+            }
           }
           await _applyResult(db, g, r, sentChecksum: sentChecksums[mutId]);
         }
@@ -715,7 +1066,13 @@ class SyncService with ChangeNotifier {
           batch.where((g) => !seen.contains(g.latest['mutation_id'])).toList(),
           isTransportError: false,
         );
-        if (resolved == 0) return false;
+        if (resolved == 0 && !enqueuedParent) {
+          _status = _status.copyWith(
+            lastError: firstRetryError ?? 'Waiting on dependent records or server response.',
+            waitingForNetwork: false,
+          );
+          return false;
+        }
       } finally {
         await db.rawUpdate(
           "UPDATE sync_changes SET worker_id = NULL, locked_at = NULL WHERE worker_id = ?",
@@ -1769,20 +2126,44 @@ class SyncService with ChangeNotifier {
           client.close(force: true);
         }
       }
+    } on TimeoutException {
+      await onTransportFailure?.call();
+      throw _HttpFailure(null, 'Server timed out while waking up or responding. Your changes are saved locally.');
+    } on HandshakeException catch (e) {
+      await onTransportFailure?.call();
+      throw _HttpFailure(null, 'Secure HTTPS connection failed (${e.message}). Check date/time or server URL.');
+    } on SocketException catch (e) {
+      await onTransportFailure?.call();
+      throw _HttpFailure(null, 'No connection to the server (${e.message}). Your changes are saved on this phone.');
     } catch (e) {
       await onTransportFailure?.call();
-      throw _HttpFailure(null, 'No connection to the server. Your changes are saved on this phone.');
+      throw _HttpFailure(null, 'Could not reach the server ($e). Your changes are saved on this phone.');
     }
-    if (res.statusCode == 401 || res.statusCode == 403) {
+    if (res.statusCode == 401) {
       throw _HttpFailure(401, sessionExpiredMessage);
+    }
+    if (res.statusCode == 403) {
+      String? msg;
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map && decoded['error'] is String) msg = decoded['error'] as String;
+      } catch (_) {}
+      throw _HttpFailure(403, msg ?? 'Access denied by server (HTTP 403).');
     }
     if (res.statusCode < 200 || res.statusCode >= 300) {
       await onTransportFailure?.call();
+      String? serverMsg;
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map && decoded['error'] is String) serverMsg = decoded['error'] as String;
+      } catch (_) {}
       throw _HttpFailure(
         res.statusCode,
         res.statusCode >= 500
-            ? 'The server is waking up or unavailable. Will retry automatically.'
-            : 'Server returned ${res.statusCode}. Will retry.',
+            ? 'The server is waking up or temporarily unavailable (HTTP ${res.statusCode}).'
+            : (res.statusCode == 404
+                ? 'Sync v2 endpoint not found (HTTP 404). Server needs update.'
+                : (serverMsg ?? 'Server returned HTTP ${res.statusCode}. Will retry.')),
       );
     }
     try {
