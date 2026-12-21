@@ -1,6 +1,7 @@
 import { createApp } from './app.js';
 import { connectDatabaseWithRetry, disconnectDatabase } from './config/db.js';
 import { env, validateEnv } from './config/env.js';
+import { startBackupScheduler, stopBackupScheduler } from './services/backupService.js';
 
 function logDbError(error, attempt) {
   console.error(`[MongoDB] Connection attempt ${attempt} failed: ${error.message}`);
@@ -31,6 +32,7 @@ function bootstrap() {
   // Start serving immediately (health checks pass, DB routes answer 503) while the DB connects.
   connectDatabaseWithRetry({ onError: logDbError }).then(() => {
     console.log(`[MongoDB] Connected to database "${env.mongodbDb}"`);
+    startBackupScheduler();
   });
 
   let shuttingDown = false;
@@ -38,6 +40,7 @@ function bootstrap() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Server] ${signal} received, shutting down gracefully...`);
+    stopBackupScheduler();
     const forceExit = setTimeout(() => process.exit(1), 10_000);
     forceExit.unref();
     server.close(async () => {

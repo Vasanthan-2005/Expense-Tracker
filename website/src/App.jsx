@@ -420,7 +420,7 @@ export default function App() {
             />
           )}
 
-          {activeTab !== 'users' && !selectedUserId && (
+          {activeTab !== 'users' && activeTab !== 'settings' && !selectedUserId && (
             <div className="card">
               <h3 className="card-title">No User Selected</h3>
               <p style={{ color: 'var(--text-muted)', fontSize: 13.5, marginBottom: 12 }}>
@@ -487,8 +487,9 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'settings' && selectedUserId && (
+          {activeTab === 'settings' && (
             <SettingsPage
+              selectedUserId={selectedUserId}
               settings={dashboard?.settings}
               syncState={dashboard?.syncState}
               onSaveSettings={handleSaveSettingsForUser}

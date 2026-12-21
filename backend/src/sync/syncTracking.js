@@ -1,17 +1,6 @@
-/**
- * Mongoose plugin that makes EVERY write to a synced collection visible to the
- * v2 pull protocol, whichever code path performed it (v1 phone sync, snapshot,
- * admin website REST, seeding, v2 sync):
- *
- *  - `uid`            stable UUID per record (assigned on insert if absent)
- *  - `version`        incremented on every write (conflict detection)
- *  - `syncUpdatedAt`  server clock time of the last write (pull cursor)
- *  - deletes leave a tombstone in `sync_tombstones` so other devices learn of them
- *
- * Existing fields and queries are untouched, so old app versions keep working.
- */
-import crypto from 'node:crypto';
 import { SyncTombstone } from '../models/SyncTombstone.js';
+import { uuidv7 } from './uids.js';
+import { sessionOpts } from '../utils/transaction.js';
 
 const UPDATE_OPS = ['findOneAndUpdate', 'updateOne', 'updateMany', 'findOneAndReplace', 'replaceOne'];
 
@@ -21,13 +10,13 @@ function isOperatorUpdate(update) {
 
 /** Adds tracking stamps to an update document in place. */
 export function stampUpdate(update, { uidFromKey = false } = {}) {
-  if (!update || Array.isArray(update)) return update; // pipeline updates are not used here
+  if (!update || Array.isArray(update)) return update;
   const now = new Date();
   if (!isOperatorUpdate(update)) {
-    // Replacement document.
     update.syncUpdatedAt = now;
     update.version = (Number(update.version) || 0) + 1;
-    if (!update.uid && !uidFromKey) update.uid = crypto.randomUUID();
+    if (!update.uid && !uidFromKey) update.uid = uuidv7();
+    if (update.isDeleted === undefined) update.isDeleted = false;
     return update;
   }
   update.$set = { ...(update.$set || {}), syncUpdatedAt: now };
@@ -35,24 +24,35 @@ export function stampUpdate(update, { uidFromKey = false } = {}) {
   if (!explicitVersion) update.$inc = { ...(update.$inc || {}), version: 1 };
   const setsUid = update.$set.uid !== undefined || update.$setOnInsert?.uid !== undefined;
   if (!setsUid && !uidFromKey) {
-    update.$setOnInsert = { ...(update.$setOnInsert || {}), uid: crypto.randomUUID() };
+    update.$setOnInsert = { ...(update.$setOnInsert || {}), uid: uuidv7() };
   }
-  // A field can't be in both $set and $setOnInsert.
+  if (update.$set.isDeleted === undefined && update.$setOnInsert?.isDeleted === undefined) {
+    update.$setOnInsert = { ...(update.$setOnInsert || {}), isDeleted: false };
+  }
   if (update.$setOnInsert) {
-    for (const k of Object.keys(update.$setOnInsert)) if (k in update.$set) delete update.$setOnInsert[k];
+    for (const k of Object.keys(update.$setOnInsert)) {
+      if (k in update.$set) delete update.$setOnInsert[k];
+    }
   }
   return update;
 }
 
 export function syncTracking(schema, { entity, keyField = null } = {}) {
-  const uidFromKey = Boolean(keyField); // settings use their key as uid
+  const uidFromKey = Boolean(keyField);
   schema.add({
     uid: { type: String, default: undefined },
     version: { type: Number, default: 0 },
+    checksum: { type: String, default: '' },
     syncUpdatedAt: { type: Date, default: undefined },
     lastMutationId: { type: String, default: undefined },
+    isDeleted: { type: Boolean, default: false, index: true },
+    deletedAt: { type: Date, default: null },
+    deletedBy: { type: String, default: null },
+    deletionReason: { type: String, default: null },
+    retentionUntil: { type: Date, default: null },
   });
   schema.index({ workspaceId: 1, syncUpdatedAt: 1, _id: 1 });
+  schema.index({ workspaceId: 1, isDeleted: 1 });
   if (!uidFromKey) {
     schema.index(
       { workspaceId: 1, uid: 1 },
@@ -63,7 +63,8 @@ export function syncTracking(schema, { entity, keyField = null } = {}) {
   schema.pre('save', function () {
     this.syncUpdatedAt = new Date();
     this.version = (this.version || 0) + 1;
-    if (!this.uid && !uidFromKey) this.uid = crypto.randomUUID();
+    if (!this.uid && !uidFromKey) this.uid = uuidv7();
+    if (this.isDeleted === undefined) this.isDeleted = false;
   });
 
   schema.pre('insertMany', function (docs) {
@@ -71,7 +72,8 @@ export function syncTracking(schema, { entity, keyField = null } = {}) {
     for (const d of Array.isArray(docs) ? docs : [docs]) {
       d.syncUpdatedAt = now;
       d.version = (d.version || 0) + 1;
-      if (!d.uid && !uidFromKey) d.uid = crypto.randomUUID();
+      if (!d.uid && !uidFromKey) d.uid = uuidv7();
+      if (d.isDeleted === undefined) d.isDeleted = false;
     }
   });
 
@@ -89,26 +91,28 @@ export function syncTracking(schema, { entity, keyField = null } = {}) {
         const d = op.insertOne.document;
         d.syncUpdatedAt = new Date();
         d.version = (d.version || 0) + 1;
-        if (!d.uid && !uidFromKey) d.uid = crypto.randomUUID();
+        if (!d.uid && !uidFromKey) d.uid = uuidv7();
+        if (d.isDeleted === undefined) d.isDeleted = false;
       }
       if (op.deleteOne || op.deleteMany) {
-        // Deletes through bulkWrite are not used by this codebase; refuse rather
-        // than silently skip a tombstone.
         throw new Error(`bulkWrite deletes are not supported on synced collection ${entity}`);
       }
     }
   });
 
-  // Tombstones: capture what is about to be deleted, record it after success.
+  // Preserve recoverable tombstone snapshots on any hard delete as a safety net.
   schema.pre(['deleteOne', 'deleteMany', 'findOneAndDelete'], { query: true, document: false }, async function () {
-    // Full documents: the tombstone keeps a snapshot so a deletion is recoverable.
-    const docs = await this.model.find(this.getFilter()).lean();
+    const session = this.getOptions()?.session;
+    const docs = await this.model.find(this.getFilter(), null, sessionOpts(session)).lean();
     this._myverseDeleted = docs;
+    this._myverseSession = session || null;
   });
+
   schema.post(['deleteOne', 'deleteMany', 'findOneAndDelete'], { query: true, document: false }, async function () {
     const docs = this._myverseDeleted || [];
     if (docs.length === 0) return;
     const now = new Date();
+    const session = this._myverseSession;
     await SyncTombstone.bulkWrite(
       docs.map((d) => {
         const uid = uidFromKey ? d[keyField] : d.uid;
@@ -119,8 +123,12 @@ export function syncTracking(schema, { entity, keyField = null } = {}) {
               $set: {
                 localId: d.localId ?? null,
                 version: (d.version || 0) + 1,
+                checksum: d.checksum || '',
                 snapshot: d,
-                deletedAt: now,
+                deletedAt: d.deletedAt || now,
+                deletedBy: d.deletedBy || 'system',
+                deletionReason: d.deletionReason || 'hard_delete',
+                retentionUntil: d.retentionUntil || new Date(now.getTime() + 90 * 86400_000),
                 syncUpdatedAt: now,
               },
             },
@@ -128,7 +136,7 @@ export function syncTracking(schema, { entity, keyField = null } = {}) {
           },
         };
       }),
-      { ordered: false },
+      sessionOpts(session, { ordered: false }),
     );
   });
 }

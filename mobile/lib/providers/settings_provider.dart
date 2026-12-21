@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import '../models/app_settings.dart';
 import '../core/database/database_helper.dart';
 import '../services/native_bubble_service.dart';
+import '../services/secure_credential_store.dart';
 
 class SettingsProvider with ChangeNotifier {
   bool _isDisposed = false;
@@ -277,7 +278,7 @@ class SettingsProvider with ChangeNotifier {
     await db.setLocalMetaSetting('auth_user_id', userId);
     await db.setLocalMetaSetting('auth_email', email);
     await db.setLocalMetaSetting('auth_user_name', name);
-    await db.setLocalMetaSetting('auth_token', token ?? '');
+    await SecureCredentialStore.instance.writeSecret('auth_token', token);
   }
 
   Future<void> clearUserSession() async {
@@ -294,9 +295,9 @@ class SettingsProvider with ChangeNotifier {
     await db.setLocalMetaSetting('auth_user_id', '');
     await db.setLocalMetaSetting('auth_email', '');
     await db.setLocalMetaSetting('auth_user_name', '');
-    await db.setLocalMetaSetting('auth_token', '');
+    await SecureCredentialStore.instance.deleteSecret('auth_token');
+    await SecureCredentialStore.instance.deleteSecret('auth_pending_secret');
     await db.setLocalMetaSetting('auth_pending_sync', '');
-    await db.setLocalMetaSetting('auth_pending_secret', '');
   }
 
   Future<void> reloadSettings() async {

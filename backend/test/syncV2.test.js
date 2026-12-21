@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 
@@ -9,10 +8,10 @@ import { env } from '../src/config/env.js';
 import { Expense } from '../src/models/Expense.js';
 import { User } from '../src/models/User.js';
 import { SERVER_LOCAL_ID_BASE } from '../src/models/SyncCounter.js';
-import { defaultUid } from '../src/sync/uids.js';
+import { isUuidV7, uuidv7 } from '../src/sync/uids.js';
 import { signUserToken } from '../src/utils/auth.js';
 
-const uuid = () => crypto.randomUUID();
+const uuid = () => uuidv7();
 const NOW = Date.parse('2026-12-19T10:00:00Z');
 
 describe('sync protocol v2', () => {
@@ -68,9 +67,9 @@ describe('sync protocol v2', () => {
     return { changes: out, cursor: c };
   }
 
-  const account = (uid, name = 'Wallet') => ({
+  const account = (uid, name = 'Wallet', extra = {}) => ({
     mutationId: uuid(), entity: 'account', uid, op: 'upsert', baseVersion: 0, clientUpdatedAtMs: NOW,
-    data: { name, opening_balance: 0, icon_code: 1, icon_font_family: null, color_value: 4278190080, is_default: false, balance_mode: 'overall', is_credit_card: false, created_at: NOW, updated_at: NOW },
+    data: { name, opening_balance: 0, icon_code: 1, icon_font_family: null, color_value: 4278190080, is_default: false, balance_mode: 'overall', is_credit_card: false, created_at: NOW, updated_at: NOW, ...extra },
   });
   const category = (uid, name = 'Food', extra = {}) => ({
     mutationId: uuid(), entity: 'category', uid, op: 'upsert', baseVersion: 0, clientUpdatedAtMs: NOW,
@@ -126,7 +125,7 @@ describe('sync protocol v2', () => {
     assert.equal((await call('GET', '/expenses', t)).body.data.length, 0);
   });
 
-  test('older data never overwrites newer; newer wins across a stale base', async () => {
+  test('stale updates preserve competing conflict versions instead of silently overwriting by timestamp', async () => {
     const t = await user('v2-conflict@example.com');
     const [a, c, e] = [uuid(), uuid(), uuid()];
     await push(t, [account(a), category(c), expense(e, c, a, 100)]);
@@ -138,15 +137,24 @@ describe('sync protocol v2', () => {
     assert.equal(r.status, 'conflict');
     assert.equal(r.server.data.amount, 200);
     assert.equal(r.server.data.category_uid, c, 'server copy references by uid');
+    // Even a newer timestamp on a stale baseVersion must preserve both versions as a conflict (Phase 5).
     const newer = { ...expense(e, c, a, 400), baseVersion: 1, clientUpdatedAtMs: NOW + 9000 };
     newer.data.updated_at = NOW + 9000;
     const w = (await push(t, [newer])).body.results[0];
-    assert.equal(w.status, 'applied');
-    assert.equal(w.resolution, 'client-newer');
+    assert.equal(w.status, 'conflict');
+    assert.ok(w.conflictId);
+    assert.equal((await call('GET', '/expenses', t)).body.data[0].amount, 200, 'cloud record is not silently overwritten');
+
+    // Explicit reconciliation resolves the conflict safely.
+    const resolved = await call('POST', `/sync/v2/conflicts/${w.conflictId}/resolve`, t, {
+      strategy: 'keep_local',
+      resolutionNotes: 'Verified updated amount',
+    });
+    assert.equal(resolved.status, 200);
     assert.equal((await call('GET', '/expenses', t)).body.data[0].amount, 400);
   });
 
-  test('deletes leave tombstones that pull delivers; re-creation outranks the tombstone', async () => {
+  test('deletes leave tombstones that pull delivers; stale resurrection is blocked and explicit restore requires conflict resolution', async () => {
     const t = await user('v2-delete@example.com');
     const [a, c, e] = [uuid(), uuid(), uuid()];
     await push(t, [account(a), category(c), expense(e, c, a)]);
@@ -156,18 +164,28 @@ describe('sync protocol v2', () => {
     const tomb = changes.find((x) => x.uid === e);
     assert.equal(tomb.deleted, true);
     assert.equal(tomb.version, 2);
+
+    // Pushing an upsert against a deleted record must NEVER silently resurrect it.
     const again = { ...expense(e, c, a, 999), baseVersion: 2, clientUpdatedAtMs: NOW + 2 };
     const r = (await push(t, [again])).body.results[0];
-    assert.equal(r.status, 'applied');
-    assert.equal(r.version, 3);
+    assert.equal(r.status, 'conflict');
+    assert.ok(r.conflictId);
+    assert.equal((await call('GET', '/expenses', t)).body.data.length, 0);
+
+    // Explicit resolution via keep_local safely restores the deleted record at version 3.
+    const restore = await call('POST', `/sync/v2/conflicts/${r.conflictId}/resolve`, t, { strategy: 'keep_local' });
+    assert.equal(restore.status, 200);
     const after2 = (await pullAll(t)).changes.filter((x) => x.uid === e);
     assert.equal(after2.length, 1);
     assert.equal(after2[0].deleted, false);
+    assert.equal(after2[0].version, 3);
   });
 
   test('every write path is visible to pull: v1 phone sync, admin REST create and delete', async () => {
     const t = await user('v2-paths@example.com');
-    await call('GET', '/categories', t); // the phone's categories exist server-side
+    const catsRes = await call('GET', '/categories', t); // server seeds UUID v7 defaults
+    const petrolCat = catsRes.body.data.find((x) => x.localId === 1);
+    assert.ok(isUuidV7(petrolCat.uid), 'seeded default category uses permanent UUID v7');
     const first = await pullAll(t);
     // Old app version (v1) on a phone
     await call('POST', '/sync/batch', t, {
@@ -180,7 +198,7 @@ describe('sync protocol v2', () => {
     const notes = delta.changes.filter((x) => x.entity === 'expense').map((x) => x.data?.note);
     assert.deepEqual(notes.sort(), ['v1', 'web']);
     const v1 = delta.changes.find((x) => x.data?.note === 'v1');
-    assert.equal(v1.data.category_uid, defaultUid('category', 1), 'legacy default category gets deterministic uid');
+    assert.equal(v1.data.category_uid, petrolCat.uid, 'v1 expense links to permanent default category UUID v7');
     await call('DELETE', `/expenses/${created.body.data.localId}`, t);
     const delta2 = await pullAll(t, delta.cursor);
     assert.ok(delta2.changes.some((x) => x.deleted && x.uid === created.body.data.uid), 'REST delete produced a tombstone');
@@ -190,20 +208,24 @@ describe('sync protocol v2', () => {
     assert.equal(tomb.snapshot.amount, 700);
   });
 
-  test('first v2 push adopts this phone\'s v1 records and default categories instead of duplicating', async () => {
+  test('first v2 push adopts this phone\'s v1 records and default categories via legacy_local_id instead of duplicating', async () => {
     const t = await user('v2-adopt@example.com');
     await call('GET', '/categories', t); // server seeds defaults
     await call('POST', '/sync/batch', t, {
       items: [{ queueId: 1, entityType: 'expense', entityKey: '5', operation: 'upsert', payload: { id: 5, amount: 500, category_id: 1, account_id: 2, note: 'from v1', date: '2026-12-18', time: '09:00', created_at: NOW, updated_at: NOW } }],
     });
     const phoneUid = uuid();
-    const petrol = defaultUid('category', 1);
-    const acct = defaultUid('account', 2);
+    const petrol = uuid();
+    const acct = uuid();
     const r = await push(t, [
-      { ...category(petrol, 'Fuel (renamed)', { is_default: true }), clientUpdatedAtMs: NOW - 99999 },
+      { ...account(acct, 'Expense Account', { is_default: true, legacy_local_id: 2 }), clientUpdatedAtMs: NOW - 99999 },
+      { ...category(petrol, 'Fuel (renamed)', { is_default: true, legacy_local_id: 1 }), clientUpdatedAtMs: NOW - 99999 },
       expense(phoneUid, petrol, acct, 500, { legacy_local_id: 5, note: 'from v1' }),
     ]);
-    assert.deepEqual(r.body.results.map((x) => [x.status, x.resolution]), [['applied', 'adopted'], ['applied', 'adopted']]);
+    assert.deepEqual(
+      r.body.results.map((x) => [x.status, x.resolution]),
+      [['applied', 'adopted'], ['applied', 'adopted'], ['applied', 'adopted']],
+    );
     const list = (await call('GET', '/expenses', t)).body.data;
     assert.equal(list.length, 1, 'adopted, not duplicated');
     assert.equal(list[0].uid, phoneUid);

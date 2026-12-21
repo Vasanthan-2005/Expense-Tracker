@@ -169,7 +169,18 @@ export function UsersOverviewPage({
                         {formatMinorUnits(u.stats.netWorth, curr)}
                       </td>
                       <td style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                        {u.lastPushAt ? new Date(u.lastPushAt).toLocaleString() : 'Never pushed'}
+                        <div>{u.lastPushAt ? new Date(u.lastPushAt).toLocaleString() : 'Never pushed'}</div>
+                        <div style={{ fontSize: 11.5, marginTop: 2 }}>
+                          Verified: <strong>{u.verifiedRecordsCount || 0}</strong>
+                          {u.openConflictsCount > 0 && (
+                            <span style={{ color: 'var(--danger)', marginLeft: 6 }}>
+                              ({u.openConflictsCount} conflicts)
+                            </span>
+                          )}
+                          {u.lastReconciliationStatus && u.lastReconciliationStatus !== 'unverified' && (
+                            <span style={{ marginLeft: 6 }}>• {u.lastReconciliationStatus}</span>
+                          )}
+                        </div>
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>

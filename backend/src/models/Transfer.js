@@ -8,6 +8,8 @@ const transferSchema = new mongoose.Schema(
     amount: { type: Number, required: true, min: 1 },
     fromAccountId: { type: Number, required: true, index: true },
     toAccountId: { type: Number, required: true, index: true },
+    fromAccountUid: { type: String, default: null, index: true },
+    toAccountUid: { type: String, default: null, index: true },
     note: { type: String, default: '' },
     date: { type: String, required: true, index: true },
     time: { type: String, required: true, default: '00:00' },

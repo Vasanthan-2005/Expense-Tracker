@@ -827,9 +827,8 @@ class FloatingBubbleService : Service() {
                 put("updated_at", nowMillis)
             }
 
-            // The database's sync triggers (schema v10) assign the record's UID and
-            // queue it for upload inside this same statement, so the expense and its
-            // sync entry are saved together or not at all.
+            // The database's sync triggers (schema v11) assign a permanent UUID v7
+            // and queue the change inside this same SQLite transaction.
             db.beginTransaction()
             try {
                 db.insertOrThrow("expenses", null, values)

@@ -52,6 +52,12 @@ et_app_export/
 # Node.js Backend & Website
 backend/node_modules/
 backend/.env
+backend/backups/
+*.fbx.enc
+*.enc.json
+mobile/android/key.properties
+*.jks
+*.keystore
 website/node_modules/
 website/dist/
 website/.env

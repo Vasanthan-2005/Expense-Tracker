@@ -1,4 +1,5 @@
 import { asyncHandler } from '../middleware/errorHandler.js';
+import { recordAudit } from '../services/auditService.js';
 import { processSyncBatch, processSnapshotSync } from '../services/syncService.js';
 import { Account } from '../models/Account.js';
 import { Category } from '../models/Category.js';
@@ -31,6 +32,15 @@ export const syncBatch = asyncHandler(async (req, res) => {
   }
 
   const result = await processSyncBatch(workspaceId, items);
+  await recordAudit({
+    workspaceId,
+    actorRole: req.auth?.role || 'user',
+    actorId: req.auth?.userId || req.auth?.adminId || workspaceId,
+    action: 'legacy_sync_batch',
+    outcome: result.failed.length === 0 ? 'success' : 'failure',
+    req,
+    details: { processed: result.processedQueueIds.length, failed: result.failed.length },
+  });
   res.json({
     ok: result.failed.length === 0,
     workspaceId,
@@ -61,6 +71,15 @@ export const syncSnapshot = asyncHandler(async (req, res) => {
   }
 
   const result = await processSnapshotSync(workspaceId, body);
+  await recordAudit({
+    workspaceId,
+    actorRole: req.auth?.role || 'user',
+    actorId: req.auth?.userId || req.auth?.adminId || workspaceId,
+    action: 'legacy_sync_snapshot',
+    outcome: 'success',
+    req,
+    details: { counts: result.counts, replaceAll: Boolean(body.replaceAll) },
+  });
   res.json({
     ok: true,
     workspaceId,
@@ -71,15 +90,16 @@ export const syncSnapshot = asyncHandler(async (req, res) => {
 
 export const getSyncStatus = asyncHandler(async (req, res) => {
   const workspaceId = req.targetWorkspaceId;
+  const active = { workspaceId, isDeleted: { $ne: true } };
   const [syncState, expenses, incomes, transfers, accounts, categories, settings] =
     await Promise.all([
       SyncState.findOne({ workspaceId }).lean(),
-      Expense.countDocuments({ workspaceId }),
-      Income.countDocuments({ workspaceId }),
-      Transfer.countDocuments({ workspaceId }),
-      Account.countDocuments({ workspaceId }),
-      Category.countDocuments({ workspaceId }),
-      Setting.countDocuments({ workspaceId }),
+      Expense.countDocuments(active),
+      Income.countDocuments(active),
+      Transfer.countDocuments(active),
+      Account.countDocuments(active),
+      Category.countDocuments(active),
+      Setting.countDocuments(active),
     ]);
 
   res.json({

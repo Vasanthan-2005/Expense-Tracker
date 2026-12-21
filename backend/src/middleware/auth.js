@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { env } from '../config/env.js';
 import { User } from '../models/User.js';
+import { recordAudit } from '../services/auditService.js';
 import { isAdminTokenCurrent, verifyToken } from '../utils/auth.js';
 import { createMyverseIdVerifier } from '../utils/myverseId.js';
 
@@ -45,19 +46,45 @@ export const requireAuth = asyncHandler(async (req, res, next) => {
     const id = verifyMyverseId(token);
     if (id) {
       // Maps strictly to the Expense Tracker account this MYVERSE ID was linked to.
-      const user = await User.findOne({ userId: id.linkedUserId }).select('userId email').lean();
+      const user = await User.findOne({ userId: id.linkedUserId }).select('userId email isActive').lean();
       if (!user) return res.status(401).json({ ok: false, error: 'Linked account not found. Please log in.' });
+      if (user.isActive === false) {
+        await recordAudit({
+          workspaceId: user.userId,
+          actorRole: 'user',
+          actorId: user.userId,
+          action: 'auth_denied_inactive',
+          outcome: 'denied',
+          req,
+        });
+        return res.status(403).json({ ok: false, error: 'Account is deactivated.' });
+      }
       req.auth = { role: 'user', userId: user.userId, email: user.email, viaMyverseId: true };
       req.targetWorkspaceId = user.userId;
       return next();
     }
   }
   if (!decoded) {
+    if (token) {
+      await recordAudit({
+        actorRole: 'anonymous',
+        action: 'auth_invalid_token',
+        outcome: 'denied',
+        req,
+      });
+    }
     return res.status(401).json({ ok: false, error: 'Authentication required. Please log in.' });
   }
 
   if (decoded.role === 'admin') {
     if (!isAdminTokenCurrent(decoded)) {
+      await recordAudit({
+        actorRole: 'admin',
+        actorId: decoded.adminId || null,
+        action: 'admin_session_expired',
+        outcome: 'denied',
+        req,
+      });
       return res.status(401).json({ ok: false, error: 'Admin session expired. Please log in again.' });
     }
     req.auth = decoded;
@@ -74,12 +101,35 @@ export const requireAuth = asyncHandler(async (req, res, next) => {
   }
 
   // Tokens are revoked when the account is deleted or its credentials are reset.
-  const user = await User.findOne({ userId }).select('userId email tokenVersion').lean();
+  const user = await User.findOne({ userId }).select('userId email tokenVersion isActive').lean();
   if (!user || (user.tokenVersion || 0) !== (decoded.tv || 0)) {
+    await recordAudit({
+      workspaceId: userId,
+      actorRole: 'user',
+      actorId: userId,
+      action: 'auth_session_revoked',
+      outcome: 'denied',
+      req,
+    });
     return res.status(401).json({
       ok: false,
       code: 'SESSION_REVOKED',
       error: 'Your session has expired. Please sign in again.',
+    });
+  }
+  if (user.isActive === false) {
+    await recordAudit({
+      workspaceId: userId,
+      actorRole: 'user',
+      actorId: userId,
+      action: 'auth_denied_inactive',
+      outcome: 'denied',
+      req,
+    });
+    return res.status(403).json({
+      ok: false,
+      code: 'ACCOUNT_DEACTIVATED',
+      error: 'Your account has been deactivated.',
     });
   }
 

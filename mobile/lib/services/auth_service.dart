@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/database/database_helper.dart';
 import '../providers/settings_provider.dart';
+import 'secure_credential_store.dart';
 import 'sync_service.dart';
 
 typedef AuthHttpPost = Future<({int statusCode, String body})> Function(
@@ -233,13 +234,14 @@ class AuthService {
       );
     }
 
-    // Existing upgrading users MUST not be blocked offline: save credentials locally
-    // and defer backend registration + full migration push to SyncService.
+    // Existing upgrading users MUST not be blocked offline: store credentials inside
+    // encrypted SecureCredentialStore (never plaintext SQLite) and defer signup to SyncService.
     final db = DatabaseHelper.instance;
+    final store = SecureCredentialStore.instance;
     final provisionalId = 'pending_${DateTime.now().millisecondsSinceEpoch}';
-    await db.setLocalMetaSetting('auth_local_pass_hash', hashLocalPassword(email, password));
+    await store.writeSecret('auth_local_pass_hash', hashLocalPassword(email, password));
+    await store.writeSecret('auth_pending_secret', password);
     await db.setLocalMetaSetting('auth_pending_sync', 'register');
-    await db.setLocalMetaSetting('auth_pending_secret', password);
     await db.setLocalMetaSetting('cloud_initial_sync_done', 'false');
     await db.setLocalMetaSetting(_ownerKey, provisionalId);
 
@@ -334,8 +336,10 @@ class AuthService {
     String password,
   ) async {
     final db = DatabaseHelper.instance;
+    final store = SecureCredentialStore.instance;
     final storedEmail = (await db.getSettingValue('auth_email'))?.toLowerCase();
-    final storedHash = await db.getSettingValue('auth_local_pass_hash');
+    final storedHash = (await store.readSecret('auth_local_pass_hash')) ??
+        await db.getSettingValue('auth_local_pass_hash');
     final storedId = await db.getSettingValue('auth_user_id');
 
     if (storedEmail == email &&
@@ -344,10 +348,11 @@ class AuthService {
         storedId != null &&
         storedId.isNotEmpty) {
       if (_isLegacyLocalHash(storedHash)) {
-        await db.setLocalMetaSetting('auth_local_pass_hash', hashLocalPassword(email, password));
+        await store.writeSecret('auth_local_pass_hash', hashLocalPassword(email, password));
       }
       final storedName = (await db.getSettingValue('auth_user_name')) ?? '';
-      final storedToken = await db.getSettingValue('auth_token');
+      final storedToken = (await store.readSecret('auth_token')) ??
+          await db.getSettingValue('auth_token');
       await settingsProvider.setUserSession(
         userId: storedId,
         email: storedEmail!,
@@ -459,11 +464,13 @@ class AuthService {
   /// Called silently by SyncService if an existing offline user created credentials without internet.
   Future<bool> completePendingRegistration(String baseUrl) async {
     final db = DatabaseHelper.instance;
+    final store = SecureCredentialStore.instance;
     final pendingSync = await db.getSettingValue('auth_pending_sync');
     if (pendingSync != 'register') return true;
 
     final email = await db.getSettingValue('auth_email');
-    final secret = await db.getSettingValue('auth_pending_secret');
+    final secret = (await store.readSecret('auth_pending_secret')) ??
+        await db.getSettingValue('auth_pending_secret');
     final name = (await db.getSettingValue('auth_user_name')) ?? '';
     if (email == null || email.isEmpty || secret == null || secret.isEmpty) {
       return false;
@@ -485,9 +492,9 @@ class AuthService {
       final userId = user['userId'] as String;
       await db.setLocalMetaSetting('auth_user_id', userId);
       await db.setLocalMetaSetting(_ownerKey, userId);
-      await db.setLocalMetaSetting('auth_token', token);
+      await store.writeSecret('auth_token', token);
+      await store.deleteSecret('auth_pending_secret');
       await db.setLocalMetaSetting('auth_pending_sync', '');
-      await db.setLocalMetaSetting('auth_pending_secret', '');
       return true;
     }
 
@@ -527,10 +534,11 @@ class AuthService {
     required String localHash,
   }) async {
     final db = DatabaseHelper.instance;
+    final store = SecureCredentialStore.instance;
     await db.setLocalMetaSetting(_ownerKey, userId);
-    await db.setLocalMetaSetting('auth_local_pass_hash', localHash);
+    await store.writeSecret('auth_local_pass_hash', localHash);
+    await store.deleteSecret('auth_pending_secret');
     await db.setLocalMetaSetting('auth_pending_sync', '');
-    await db.setLocalMetaSetting('auth_pending_secret', '');
     await settingsProvider.setUserSession(
       userId: userId,
       email: email,
