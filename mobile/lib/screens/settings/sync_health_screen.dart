@@ -36,7 +36,13 @@ class _SyncHealthScreenState extends State<SyncHealthScreen> {
       _error = null;
     });
     try {
-      await SyncService.instance.flushPending(ignoreBackoff: true);
+      final pushOutcome = await SyncService.instance.flushPendingDetailed(ignoreBackoff: true);
+      if (pushOutcome.sessionExpired) {
+        if (mounted) {
+          setState(() => _error = pushOutcome.message);
+        }
+        return;
+      }
       final r = await SyncService.instance.integrityReport();
       final db = await DatabaseHelper.instance.database;
       final conflicts = await SyncService.instance.listOpenConflicts();

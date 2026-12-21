@@ -25,6 +25,13 @@ class SecureCredentialStore {
 
   Directory? _overrideDir;
   final Map<String, String> _memoryFallback = {};
+  Future<void> _opLock = Future.value();
+
+  Future<T> _serialized<T>(Future<T> Function() fn) {
+    final next = _opLock.then((_) => fn());
+    _opLock = next.then((_) {}, onError: (_) {});
+    return next;
+  }
 
   /// Overrides storage directory during automated tests (`sqflite_common_ffi` without plugins).
   void setTestDirectory(Directory? dir) {
@@ -150,33 +157,37 @@ class SecureCredentialStore {
     final file = File(p.join(dir.path, 'credentials.enc'));
     final tmp = File(p.join(dir.path, 'credentials.enc.tmp'));
     await tmp.writeAsString(_encryptMap(data, masterKey), flush: true);
-    if (await file.exists()) await file.delete();
-    await tmp.rename(file.path);
-  }
-
-  Future<String?> readSecret(String key) async {
-    final all = await _readAll();
-    return all[key];
-  }
-
-  Future<void> writeSecret(String key, String? value) async {
-    final all = await _readAll();
-    if (value == null || value.isEmpty) {
-      all.remove(key);
-    } else {
-      all[key] = value;
+    try {
+      await tmp.rename(file.path);
+    } catch (_) {
+      if (await file.exists()) await file.delete();
+      await tmp.rename(file.path);
     }
-    await _writeAll(all);
   }
+
+  Future<String?> readSecret(String key) => _serialized(() async {
+        final all = await _readAll();
+        return all[key];
+      });
+
+  Future<void> writeSecret(String key, String? value) => _serialized(() async {
+        final all = await _readAll();
+        if (value == null || value.isEmpty) {
+          all.remove(key);
+        } else {
+          all[key] = value;
+        }
+        await _writeAll(all);
+      });
 
   Future<void> deleteSecret(String key) => writeSecret(key, null);
 
-  Future<void> clearAll() async {
-    _memoryFallback.clear();
-    final dir = await _resolveStorageDir();
-    if (dir != null) {
-      final file = File(p.join(dir.path, 'credentials.enc'));
-      if (await file.exists()) await file.delete();
-    }
-  }
+  Future<void> clearAll() => _serialized(() async {
+        _memoryFallback.clear();
+        final dir = await _resolveStorageDir();
+        if (dir != null) {
+          final file = File(p.join(dir.path, 'credentials.enc'));
+          if (await file.exists()) await file.delete();
+        }
+      });
 }
