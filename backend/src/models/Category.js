@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { syncTracking } from '../sync/syncTracking.js';
 
 const categorySchema = new mongoose.Schema(
   {
@@ -26,5 +27,7 @@ const categorySchema = new mongoose.Schema(
 );
 
 categorySchema.index({ workspaceId: 1, localId: 1 }, { unique: true });
+
+categorySchema.plugin(syncTracking, { entity: 'category' });
 
 export const Category = mongoose.model('Category', categorySchema);

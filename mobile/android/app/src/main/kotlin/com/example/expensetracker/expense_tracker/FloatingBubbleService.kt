@@ -27,7 +27,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
-import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
@@ -796,11 +795,17 @@ class FloatingBubbleService : Service() {
     }
 
     private fun saveExpenseToDatabase(amountDouble: Double, categoryName: String, description: String = "") {
+        var db: SQLiteDatabase? = null
         try {
-            val dbFile = findDatabaseFile() ?: return
-            dbFile.parentFile?.mkdirs()
+            val dbFile = findDatabaseFile()
+            if (dbFile == null || !dbFile.exists()) {
+                notifySaveFailed("Open Expense Tracker once before using quick add.")
+                return
+            }
 
-            val db = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+            db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READWRITE)
+            // Wait (instead of failing) if the app is writing at the same moment.
+            db.rawQuery("PRAGMA busy_timeout = 5000", null).close()
             val now = Date()
             val nowMillis = now.time
 
@@ -811,7 +816,8 @@ class FloatingBubbleService : Service() {
             val accountId = resolvePaymentAccountId(db, selectedPaymentMethod)
 
             val values = ContentValues().apply {
-                put("amount", (amountDouble * 100).toLong())
+                // Round, don't truncate: 10.29 must be 1029 paise, not 1028.
+                put("amount", Math.round(amountDouble * 100))
                 put("category_id", categoryId)
                 put("account_id", accountId)
                 put("note", if (description.isNotEmpty()) description else "Quick Add via Bubble")
@@ -821,56 +827,31 @@ class FloatingBubbleService : Service() {
                 put("updated_at", nowMillis)
             }
 
-            val rowId = db.insert("expenses", null, values)
-            if (rowId > 0) {
-                enqueueExpenseSync(db, rowId, values, nowMillis)
+            // The database's sync triggers (schema v11) assign a permanent UUID v7
+            // and queue the change inside this same SQLite transaction.
+            db.beginTransaction()
+            try {
+                db.insertOrThrow("expenses", null, values)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
-            db.close()
 
             sendBroadcast(Intent(ACTION_EXPENSE_ADDED))
         } catch (e: Exception) {
             e.printStackTrace()
+            notifySaveFailed("Couldn't save this expense. Please add it in the app.")
+        } finally {
+            try { db?.close() } catch (_: Exception) {}
         }
     }
 
-    private fun enqueueExpenseSync(
-        db: SQLiteDatabase,
-        expenseId: Long,
-        values: ContentValues,
-        nowMillis: Long
-    ) {
+    /** Never fail silently: the user must know an expense was not recorded. */
+    private fun notifySaveFailed(message: String) {
         try {
-            val tableCursor = db.rawQuery(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='sync_queue' LIMIT 1",
-                null
-            )
-            val hasSyncQueue = tableCursor.moveToFirst()
-            tableCursor.close()
-            if (!hasSyncQueue) return
-
-            val payloadJson = JSONObject().apply {
-                put("id", expenseId)
-                put("amount", values.getAsLong("amount"))
-                put("category_id", values.getAsInteger("category_id"))
-                put("account_id", values.getAsInteger("account_id"))
-                put("note", values.getAsString("note") ?: "")
-                put("date", values.getAsString("date") ?: "")
-                put("time", values.getAsString("time") ?: "00:00")
-                put("created_at", values.getAsLong("created_at"))
-                put("updated_at", values.getAsLong("updated_at"))
-            }.toString()
-
-            val queueValues = ContentValues().apply {
-                put("entity_type", "expense")
-                put("entity_key", expenseId.toString())
-                put("operation", "upsert")
-                put("payload", payloadJson)
-                put("status", "pending")
-                put("attempts", 0)
-                put("created_at", nowMillis)
-                put("updated_at", nowMillis)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(applicationContext, message, android.widget.Toast.LENGTH_LONG).show()
             }
-            db.insert("sync_queue", null, queueValues)
         } catch (_: Exception) {}
     }
 

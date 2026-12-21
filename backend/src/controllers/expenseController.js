@@ -1,12 +1,22 @@
+import { env } from '../config/env.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
+import { Account } from '../models/Account.js';
+import { Category } from '../models/Category.js';
 import { Expense } from '../models/Expense.js';
+import { Income } from '../models/Income.js';
+import { SyncTombstone } from '../models/SyncTombstone.js';
+import { Transfer } from '../models/Transfer.js';
+import { recordAudit } from '../services/auditService.js';
 import { normalizeExpensePayload } from '../services/syncService.js';
+import { computeRecordChecksum } from '../sync/checksum.js';
+import { uuidv7 } from '../sync/uids.js';
 import { allocateNextLocalId } from '../utils/defaults.js';
+import { runInTransaction, sessionOpts } from '../utils/transaction.js';
 import { optionalInt, optionalIsoDate, parseLimit, parseLocalId, searchFilter } from '../utils/validation.js';
 
 export const listExpenses = asyncHandler(async (req, res) => {
   const workspaceId = req.targetWorkspaceId;
-  const filter = { workspaceId };
+  const filter = { workspaceId, isDeleted: { $ne: true } };
 
   const categoryId = optionalInt(req.query.categoryId);
   const accountId = optionalInt(req.query.accountId);
@@ -48,20 +58,48 @@ export const createExpenses = asyncHandler(async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Each expense item must be an object' });
   }
 
-  let nextId = await allocateNextLocalId(Expense, workspaceId);
-  const created = [];
+  const created = await runInTransaction(async (session) => {
+    const [categories, accounts] = await Promise.all([
+      Category.find({ workspaceId, isDeleted: { $ne: true } }, null, sessionOpts(session)).select({ localId: 1, uid: 1 }).lean(),
+      Account.find({ workspaceId, isDeleted: { $ne: true } }, null, sessionOpts(session)).select({ localId: 1, uid: 1 }).lean(),
+    ]);
+    const catById = new Map(categories.map((c) => [c.localId, c.uid]));
+    const accById = new Map(accounts.map((a) => [a.localId, a.uid]));
 
-  for (const raw of rawItems) {
-    const requestedId = raw.localId ?? raw.id;
-    const localId = requestedId != null ? Number(requestedId) : nextId++;
-    const normalized = normalizeExpensePayload(raw, localId);
-    const saved = await Expense.findOneAndUpdate(
-      { workspaceId, localId: normalized.localId },
-      { $set: { ...normalized, workspaceId } },
-      { upsert: true, returnDocument: 'after' }
-    ).lean();
-    created.push(saved);
-  }
+    const docs = [];
+    for (const raw of rawItems) {
+      const localId = await allocateNextLocalId(Expense, workspaceId, session);
+      const normalized = normalizeExpensePayload(raw, localId);
+      normalized.localId = localId;
+      const uid = uuidv7();
+      const categoryUid = catById.get(normalized.categoryId) ?? null;
+      const accountUid = normalized.accountId != null ? (accById.get(normalized.accountId) ?? null) : null;
+      const checksum = computeRecordChecksum('expense', {
+        ...normalized,
+        uid,
+        categoryUid,
+        accountUid,
+        isDeleted: false,
+      });
+
+      const [saved] = await Expense.create(
+        [
+          {
+            ...normalized,
+            workspaceId,
+            uid,
+            categoryUid,
+            accountUid,
+            checksum,
+            isDeleted: false,
+          },
+        ],
+        sessionOpts(session),
+      );
+      docs.push(saved.toObject());
+    }
+    return docs;
+  });
 
   res.status(201).json({
     ok: true,
@@ -72,36 +110,128 @@ export const createExpenses = asyncHandler(async (req, res) => {
 export const updateExpense = asyncHandler(async (req, res) => {
   const workspaceId = req.targetWorkspaceId;
   const localId = parseLocalId(req.params.localId);
-  const existing = await Expense.findOne({ workspaceId, localId }).lean();
-  if (!existing) {
+
+  const updated = await runInTransaction(async (session) => {
+    const existing = await Expense.findOne({ workspaceId, localId, isDeleted: { $ne: true } }, null, sessionOpts(session)).lean();
+    if (!existing) return null;
+
+    const merged = normalizeExpensePayload(
+      {
+        ...existing,
+        ...req.body,
+        localId,
+        createdAtMs: existing.createdAtMs,
+        updatedAtMs: Date.now(),
+      },
+      localId,
+    );
+
+    const [cat, acc] = await Promise.all([
+      Category.findOne({ workspaceId, localId: merged.categoryId, isDeleted: { $ne: true } }, null, sessionOpts(session)).select({ uid: 1 }).lean(),
+      merged.accountId != null
+        ? Account.findOne({ workspaceId, localId: merged.accountId, isDeleted: { $ne: true } }, null, sessionOpts(session)).select({ uid: 1 }).lean()
+        : null,
+    ]);
+
+    const uid = existing.uid || uuidv7();
+    const categoryUid = cat?.uid || existing.categoryUid || null;
+    const accountUid = acc?.uid ?? (merged.accountId == null ? null : existing.accountUid || null);
+    const checksum = computeRecordChecksum('expense', {
+      ...merged,
+      uid,
+      categoryUid,
+      accountUid,
+      isDeleted: false,
+    });
+
+    return Expense.findOneAndUpdate(
+      { _id: existing._id, version: existing.version },
+      {
+        $set: {
+          ...merged,
+          workspaceId,
+          uid,
+          categoryUid,
+          accountUid,
+          checksum,
+        },
+      },
+      sessionOpts(session, { returnDocument: 'after' }),
+    ).lean();
+  });
+
+  if (!updated) {
     return res.status(404).json({ ok: false, error: 'Expense not found' });
   }
-
-  const merged = normalizeExpensePayload(
-    {
-      ...existing,
-      ...req.body,
-      localId,
-      updatedAtMs: Date.now(),
-    },
-    localId
-  );
-
-  const updated = await Expense.findOneAndUpdate(
-    { workspaceId, localId },
-    { $set: { ...merged, workspaceId } },
-    { returnDocument: 'after' }
-  ).lean();
-
   res.json({ ok: true, data: updated });
 });
 
 export const deleteExpense = asyncHandler(async (req, res) => {
   const workspaceId = req.targetWorkspaceId;
   const localId = parseLocalId(req.params.localId);
-  const result = await Expense.deleteOne({ workspaceId, localId });
-  if (result.deletedCount === 0) {
+
+  const deleted = await runInTransaction(async (session) => {
+    const existing = await Expense.findOne({ workspaceId, localId, isDeleted: { $ne: true } }, null, sessionOpts(session)).lean();
+    if (!existing) return null;
+
+    const now = new Date();
+    const uid = existing.uid || uuidv7();
+    const nextVersion = (existing.version || 0) + 1;
+    const retentionUntil = new Date(now.getTime() + env.tombstoneRetentionDays * 86400_000);
+    const checksum = computeRecordChecksum('expense', { ...existing, uid, isDeleted: true });
+
+    await Expense.updateOne(
+      { _id: existing._id },
+      {
+        $set: {
+          uid,
+          isDeleted: true,
+          deletedAt: now,
+          deletedBy: req.auth?.userId || req.auth?.adminId || 'api',
+          deletionReason: 'rest_delete',
+          retentionUntil,
+          version: nextVersion,
+          checksum,
+        },
+      },
+      sessionOpts(session),
+    );
+
+    await SyncTombstone.findOneAndUpdate(
+      { workspaceId, entity: 'expense', uid },
+      {
+        $set: {
+          localId,
+          version: nextVersion,
+          checksum,
+          deletedAt: now,
+          deletedBy: req.auth?.userId || req.auth?.adminId || 'api',
+          deletionReason: 'rest_delete',
+          retentionUntil,
+          syncUpdatedAt: now,
+          snapshot: existing,
+        },
+      },
+      sessionOpts(session, { upsert: true }),
+    );
+
+    await recordAudit({
+      workspaceId,
+      actorRole: req.auth?.role || 'user',
+      actorId: req.auth?.userId || req.auth?.adminId,
+      action: 'expense_soft_deleted',
+      outcome: 'success',
+      entity: 'expense',
+      recordUid: uid,
+      req,
+      session,
+    });
+
+    return existing;
+  });
+
+  if (!deleted) {
     return res.status(404).json({ ok: false, error: 'Expense not found' });
   }
-  res.json({ ok: true, deletedLocalId: localId });
+  res.json({ ok: true, deletedLocalId: localId, uid: deleted.uid });
 });

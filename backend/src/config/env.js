@@ -11,12 +11,13 @@ const nodeEnv = process.env.NODE_ENV || 'development';
 const isProduction = nodeEnv === 'production';
 const isTest = nodeEnv === 'test' || process.env.NODE_TEST_CONTEXT !== undefined;
 
-// Development-only fallbacks. These are refused in production (see validateEnv).
 const DEV_MASTER_ID = 'admin@expensetracker.com';
 const DEV_MASTER_PASS = 'Master@1234';
 const DEV_AUTH_SECRET = 'dev-only-insecure-auth-secret-change-me';
+const DEV_BACKUP_KEY = 'dev-only-backup-encryption-key-change-me-32';
 const KNOWN_WEAK_SECRETS = new Set([
   DEV_AUTH_SECRET,
+  DEV_BACKUP_KEY,
   'replace-with-strong-random-secret',
   'expense_tracker_auth_secret_key_2026',
 ]);
@@ -45,6 +46,12 @@ export const env = {
   masterAdminId: process.env.MASTER_ADMIN_ID || (isProduction ? '' : DEV_MASTER_ID),
   masterAdminPass: process.env.MASTER_ADMIN_PASS || (isProduction ? '' : DEV_MASTER_PASS),
   authSecret: process.env.AUTH_SECRET || (isProduction ? '' : DEV_AUTH_SECRET),
+  backupEncryptionKey: process.env.BACKUP_ENCRYPTION_KEY || (isProduction ? '' : DEV_BACKUP_KEY),
+  backupDir: process.env.BACKUP_DIR || path.resolve(__dirname, '../../backups'),
+  backupRetentionDays: Math.max(1, Number(process.env.BACKUP_RETENTION_DAYS || 30)),
+  backupMaxCount: Math.max(1, Number(process.env.BACKUP_MAX_COUNT || 50)),
+  backupScheduleMinutes: Math.max(0, Number(process.env.BACKUP_SCHEDULE_MINUTES || 0)),
+  tombstoneRetentionDays: Math.max(7, Number(process.env.TOMBSTONE_RETENTION_DAYS || 90)),
 };
 
 /**
@@ -65,6 +72,12 @@ export function validateEnv(config = env) {
     }
     if (config.corsOrigins.length === 0) {
       problems.push('CORS_ORIGINS must list the admin website origin(s), e.g. https://admin.example.com.');
+    }
+    if (
+      config.backupEncryptionKey &&
+      (config.backupEncryptionKey.length < 32 || KNOWN_WEAK_SECRETS.has(config.backupEncryptionKey))
+    ) {
+      problems.push('BACKUP_ENCRYPTION_KEY must be at least 32 random characters when configured.');
     }
   }
 

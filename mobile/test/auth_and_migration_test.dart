@@ -14,6 +14,8 @@ import 'package:expense_tracker/screens/auth/auth_screen.dart';
 import 'package:expense_tracker/services/auth_service.dart';
 import 'package:expense_tracker/services/sync_service.dart';
 
+import 'support/fake_v2_server.dart';
+
 void main() {
   setUpAll(() {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -88,37 +90,15 @@ void main() {
       expect(settingsProvider.isAuthenticated, isTrue);
       expect(settingsProvider.authUserId, equals('usr_migrated_1'));
 
-      // Push via SyncService verifies all existing local data pushes under usr_migrated_1
-      String? syncedWorkspace;
-      int pushedExpenses = 0;
+      // Push via SyncService: all existing local data goes up under the new account.
+      final server = FakeV2Server();
       SyncService.instance.allowInTests = true;
-      SyncService.instance.customHttpPost = (uri, headers, body) async {
-        final decoded = jsonDecode(body) as Map<String, dynamic>;
-        expect(headers['Authorization'], equals('Bearer jwt_migrated_user_1'));
-        syncedWorkspace = decoded['workspaceId'] as String?;
-        if (uri.path.endsWith('/api/sync/snapshot')) {
-          final exps = decoded['expenses'] as List<dynamic>? ?? const [];
-          pushedExpenses += exps.length;
-          return (statusCode: 200, body: jsonEncode({'ok': true}));
-        }
-        if (uri.path.endsWith('/api/sync/batch')) {
-          final items = decoded['items'] as List<dynamic>? ?? const [];
-          return (
-            statusCode: 200,
-            body: jsonEncode({
-              'ok': true,
-              'processedQueueIds': items.map((e) => (e as Map)['queueId']).toList(),
-              'failed': <dynamic>[],
-            }),
-          );
-        }
-        return (statusCode: 404, body: '{}');
-      };
+      SyncService.instance.customHttp = server.handle;
 
       final syncOk = await SyncService.instance.flushPending(ignoreBackoff: true);
       expect(syncOk, isTrue);
-      expect(syncedWorkspace, equals('usr_migrated_1'));
-      expect(pushedExpenses, equals(1));
+      expect(server.authHeaders.toSet(), {'Bearer jwt_migrated_user_1'});
+      expect(server.pushed('expense').length, equals(1));
     });
 
     test('2. Offline existing user registration defers server signup and completes in SyncService', () async {
@@ -168,29 +148,24 @@ void main() {
         );
       };
 
-      String? finalWorkspace;
+      final server = FakeV2Server();
       SyncService.instance.allowInTests = true;
-      SyncService.instance.customHttpPost = (uri, headers, body) async {
-        final decoded = jsonDecode(body) as Map<String, dynamic>;
-        finalWorkspace = decoded['workspaceId'] as String?;
-        if (uri.path.endsWith('/api/sync/snapshot')) {
-          return (statusCode: 200, body: jsonEncode({'ok': true}));
-        }
-        final items = decoded['items'] as List<dynamic>? ?? const [];
-        return (
-          statusCode: 200,
-          body: jsonEncode({
-            'ok': true,
-            'processedQueueIds': items.map((e) => (e as Map)['queueId']).toList(),
-            'failed': <dynamic>[],
-          }),
-        );
-      };
+      SyncService.instance.customHttp = server.handle;
 
       final ok = await SyncService.instance.flushPending(ignoreBackoff: true);
       expect(ok, isTrue);
-      expect(finalWorkspace, equals('usr_deferred_99'));
-      expect(await dbHelper.getSettingValue('auth_pending_secret'), equals(''));
+      final token = await dbHelper.getSettingValue('auth_token');
+      expect(server.authHeaders.last, equals('Bearer $token'), reason: 'synced as the newly registered user');
+      expect(await dbHelper.getSettingValue('auth_user_id'), equals('usr_deferred_99'));
+      expect(await dbHelper.getSettingValue('auth_pending_secret'), anyOf(isNull, isEmpty));
+
+      // Secrets must never live in plaintext SQLite `settings` table
+      final rawDb = await dbHelper.database;
+      final leaked = await rawDb.query(
+        'settings',
+        where: "key IN ('auth_token', 'auth_local_pass_hash', 'auth_pending_secret')",
+      );
+      expect(leaked, isEmpty);
     });
 
     test('3. Forgot password reset using Master ID and Master Password updates credentials', () async {
