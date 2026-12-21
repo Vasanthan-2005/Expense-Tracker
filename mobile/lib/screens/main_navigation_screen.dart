@@ -123,9 +123,16 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> with Widget
     ];
 
     return Scaffold(
-      body: IndexedStack(
-        index: currentIndex,
-        children: screens,
+      body: Column(
+        children: [
+          const _SyncAttentionBanner(),
+          Expanded(
+            child: IndexedStack(
+              index: currentIndex,
+              children: screens,
+            ),
+          ),
+        ],
       ),
       floatingActionButton: _currentTab == NavTab.dashboard
           ? FloatingActionButton.extended(
@@ -149,6 +156,56 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> with Widget
         },
         destinations: destinations,
       ),
+    );
+  }
+}
+
+
+/// Appears only when the user must know or do something about sync.
+class _SyncAttentionBanner extends StatelessWidget {
+  const _SyncAttentionBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: SyncService.instance,
+      builder: (context, _) {
+        final s = SyncService.instance.status;
+        final needsAttention = s.sessionExpired || s.failedCount > 0 || (s.pendingCount > 0 && s.waitingForNetwork);
+        if (!needsAttention) return const SizedBox.shrink();
+        final scheme = Theme.of(context).colorScheme;
+        final critical = s.sessionExpired || s.failedCount > 0;
+        return SafeArea(
+          bottom: false,
+          child: Material(
+            color: critical ? scheme.errorContainer : scheme.secondaryContainer,
+            child: InkWell(
+              onTap: () => unawaited(SyncService.instance.flushPending(ignoreBackoff: true)),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                child: Row(
+                  children: [
+                    Icon(
+                      s.sessionExpired ? Icons.lock_clock_rounded : (s.failedCount > 0 ? Icons.report_problem_rounded : Icons.cloud_off_rounded),
+                      size: 18,
+                      color: critical ? scheme.onErrorContainer : scheme.onSecondaryContainer,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        s.label,
+                        style: TextStyle(fontSize: 13, color: critical ? scheme.onErrorContainer : scheme.onSecondaryContainer),
+                      ),
+                    ),
+                    if (!s.sessionExpired)
+                      Text('Retry', style: TextStyle(fontWeight: FontWeight.w700, color: critical ? scheme.onErrorContainer : scheme.onSecondaryContainer)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

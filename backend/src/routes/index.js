@@ -9,12 +9,29 @@ import {
 } from '../controllers/authController.js';
 import {
   adminLogin,
+  createBackupHandler,
+  deleteUserByAdmin,
+  listAuditLogsHandler,
+  listBackupsHandler,
   listUsersWithStats,
   resetUserCredentialsByAdmin,
-  deleteUserByAdmin,
+  restoreBackupHandler,
+  verifyBackupHandler,
 } from '../controllers/adminController.js';
 import { syncBatch, syncSnapshot, getSyncStatus } from '../controllers/syncController.js';
 import { getDashboard } from '../controllers/dashboardController.js';
+import {
+  syncV2Conflicts,
+  syncV2Dashboard,
+  syncV2Inventory,
+  syncV2MigrationReport,
+  syncV2Pull,
+  syncV2Push,
+  syncV2Reconcile,
+  syncV2ReconcileHistory,
+  syncV2ResolveConflict,
+  syncV2Verify,
+} from '../controllers/syncV2Controller.js';
 import {
   listExpenses,
   createExpenses,
@@ -88,6 +105,16 @@ export function createApiRouter() {
     limit: 1500,
     message: 'Too many requests. Please slow down.',
   });
+  const syncLimiter = limiter({
+    windowMinutes: 1,
+    limit: 240,
+    message: 'Sync rate limit reached. Please retry after a brief pause.',
+  });
+  const adminLimiter = limiter({
+    windowMinutes: 15,
+    limit: 300,
+    message: 'Admin rate limit reached. Please slow down.',
+  });
 
   // Public health check (no DB requirement so it reports DB status instead of failing).
   router.get('/health', getHealth);
@@ -102,14 +129,31 @@ export function createApiRouter() {
 
   // Master Admin authentication & user-level management
   router.post('/admin/login', masterLimiter, adminLogin);
-  router.get('/admin/users', requireAdmin, listUsersWithStats);
-  router.post('/admin/users/:userId/reset-credentials', requireAdmin, resetUserCredentialsByAdmin);
-  router.delete('/admin/users/:userId', requireAdmin, deleteUserByAdmin);
+  router.get('/admin/users', adminLimiter, requireAdmin, listUsersWithStats);
+  router.post('/admin/users/:userId/reset-credentials', adminLimiter, requireAdmin, resetUserCredentialsByAdmin);
+  router.delete('/admin/users/:userId', adminLimiter, requireAdmin, deleteUserByAdmin);
+  router.get('/admin/backups', adminLimiter, requireAdmin, listBackupsHandler);
+  router.post('/admin/backups/create', adminLimiter, requireAdmin, createBackupHandler);
+  router.post('/admin/backups/:backupId/verify-restore', adminLimiter, requireAdmin, verifyBackupHandler);
+  router.post('/admin/backups/:backupId/restore', adminLimiter, requireAdmin, restoreBackupHandler);
+  router.get('/admin/audit-logs', adminLimiter, requireAdmin, listAuditLogsHandler);
 
   // Sync (scoped to the user's workspace, or the admin-selected workspace)
-  router.post('/sync/batch', requireAuth, syncBatch);
-  router.post('/sync/snapshot', requireAuth, syncSnapshot);
-  router.get('/sync/status', requireAuth, getSyncStatus);
+  router.post('/sync/batch', syncLimiter, requireAuth, syncBatch);
+  router.post('/sync/snapshot', syncLimiter, requireAuth, syncSnapshot);
+  router.get('/sync/status', syncLimiter, requireAuth, getSyncStatus);
+
+  // Sync protocol v2: UUID v7 records, idempotent mutations, versions, SHA-256 verification, conflicts, reconciliation.
+  router.post('/sync/v2/push', syncLimiter, requireAuth, syncV2Push);
+  router.get('/sync/v2/pull', syncLimiter, requireAuth, syncV2Pull);
+  router.get('/sync/v2/inventory', syncLimiter, requireAuth, syncV2Inventory);
+  router.post('/sync/v2/verify', syncLimiter, requireAuth, syncV2Verify);
+  router.get('/sync/v2/dashboard', syncLimiter, requireAuth, syncV2Dashboard);
+  router.get('/sync/v2/conflicts', syncLimiter, requireAuth, syncV2Conflicts);
+  router.post('/sync/v2/conflicts/:conflictId/resolve', syncLimiter, requireAuth, syncV2ResolveConflict);
+  router.post('/sync/v2/reconcile', syncLimiter, requireAuth, syncV2Reconcile);
+  router.get('/sync/v2/reconcile/history', syncLimiter, requireAuth, syncV2ReconcileHistory);
+  router.post('/sync/v2/migration-report', syncLimiter, requireAuth, syncV2MigrationReport);
 
   // Dashboard & analytics
   router.get('/dashboard', requireAuth, getDashboard);

@@ -9,6 +9,7 @@ import '../../services/auth_service.dart';
 import '../../services/export_import_service.dart';
 import '../../services/native_bubble_service.dart';
 import '../../services/sync_service.dart';
+import 'sync_health_screen.dart';
 import '../../core/database/database_helper.dart';
 import '../../models/app_settings.dart';
 import '../../models/account.dart';
@@ -1782,13 +1783,9 @@ class _SettingsScreenState extends State<SettingsScreen>
               builder: (context, _) {
                 final syncStatus = SyncService.instance.status;
                 final pending = syncStatus.pendingCount;
-                final syncText = syncStatus.isSyncing
-                    ? 'Pushing queued changes in background...'
-                    : (pending > 0
-                        ? '$pending pending change${pending == 1 ? '' : 's'} (saved locally)'
-                        : (syncStatus.lastSyncAt != null
-                            ? 'All local data synced (${syncStatus.lastSyncAt!.toLocal().toString().substring(0, 16)})'
-                            : 'Ready (offline-first queue active)'));
+                final syncText = syncStatus.lastSyncAt != null && pending == 0 && syncStatus.failedCount == 0 && !syncStatus.isSyncing
+                    ? '${syncStatus.label} (${syncStatus.lastSyncAt!.toLocal().toString().substring(0, 16)})'
+                    : syncStatus.label;
 
                 return _ModernCard(
                   children: [
@@ -1863,13 +1860,46 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     const Divider(height: 1),
                     _ModernTile(
+                      icon: Icons.fact_check_outlined,
+                      iconColor: syncStatus.failedCount > 0 || syncStatus.conflictCount > 0
+                          ? theme.colorScheme.error
+                          : const Color(0xFF10B981),
+                      title: 'Cloud Verification & Reconciliation',
+                      subtitle:
+                          '${syncStatus.statusText} (${syncStatus.completionPercent.toStringAsFixed(syncStatus.completionPercent == 100.0 || syncStatus.completionPercent == 0.0 ? 0 : 1)}%) · ${syncStatus.verifiedCount}/${syncStatus.totalLocalRecords} verified',
+                      trailing: const Icon(Icons.chevron_right, size: 18, color: Colors.grey),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => const SyncHealthScreen()),
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    _ModernTile(
                       icon: Icons.logout_rounded,
                       iconColor: theme.colorScheme.error,
                       title: 'Sign Out',
                       subtitle: 'Lock app and require login again',
                       isDestructive: true,
                       onTap: () async {
-                        await context.read<SettingsProvider>().clearUserSession();
+                        final provider = context.read<SettingsProvider>();
+                        if (pending > 0) {
+                          final go = await showDialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              title: const Text('Changes not uploaded yet'),
+                              content: Text(
+                                '$pending change${pending == 1 ? ' is' : 's are'} saved on this phone but not yet in the cloud. '
+                                'They stay on this phone and upload when you sign back in to this account.',
+                              ),
+                              actions: [
+                                TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Stay signed in')),
+                                TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Sign out')),
+                              ],
+                            ),
+                          );
+                          if (go != true) return;
+                        }
+                        await provider.clearUserSession();
                       },
                     ),
                   ],

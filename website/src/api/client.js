@@ -227,4 +227,51 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ workspaceId, settings }),
     }),
+
+  getSyncDashboard: (workspaceId) => request(withWorkspace('/sync/v2/dashboard', workspaceId)),
+
+  getSyncConflicts: (workspaceId, status = 'open') =>
+    request(withWorkspace('/sync/v2/conflicts', workspaceId, { status })),
+
+  resolveSyncConflict: (workspaceId, conflictId, payload) =>
+    request(withWorkspace(`/sync/v2/conflicts/${encodeURIComponent(conflictId)}/resolve`, workspaceId), {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, workspaceId }),
+    }),
+
+  runReconciliation: (workspaceId) =>
+    request(withWorkspace('/sync/v2/reconcile', workspaceId), {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId, records: [] }),
+    }),
+
+  getReconcileHistory: (workspaceId) =>
+    request(withWorkspace('/sync/v2/reconcile/history', workspaceId)),
+
+  listBackups: (limit = 20) => request(`/admin/backups?limit=${limit}`),
+
+  createBackup: ({ scope = 'full', workspaceId = null } = {}) =>
+    request('/admin/backups/create', {
+      method: 'POST',
+      body: JSON.stringify({ scope, ...(workspaceId ? { workspaceId } : {}) }),
+    }),
+
+  verifyBackup: (backupId) =>
+    request(`/admin/backups/${encodeURIComponent(backupId)}/verify-restore`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  restoreBackup: (backupId, { confirmRestore = true, asOf = null } = {}) =>
+    request(`/admin/backups/${encodeURIComponent(backupId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmRestore, ...(asOf ? { asOf } : {}) }),
+    }),
+
+  listAuditLogs: ({ workspaceId, action, limit = 30 } = {}) => {
+    const q = new URLSearchParams({ limit: String(limit) });
+    if (workspaceId) q.set('workspaceId', workspaceId);
+    if (action) q.set('action', action);
+    return request(`/admin/audit-logs?${q.toString()}`);
+  },
 };
