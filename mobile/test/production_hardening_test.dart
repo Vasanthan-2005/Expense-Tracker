@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite/sqflite.dart' show Sqflite;
@@ -10,6 +11,8 @@ import 'package:expense_tracker/models/account.dart';
 import 'package:expense_tracker/models/expense.dart';
 import 'package:expense_tracker/providers/settings_provider.dart';
 import 'package:expense_tracker/services/auth_service.dart';
+import 'package:expense_tracker/services/local_account_vault.dart';
+import 'package:expense_tracker/services/secure_credential_store.dart';
 import 'package:expense_tracker/services/sync_service.dart';
 
 import 'support/fake_v2_server.dart';
@@ -73,7 +76,7 @@ void main() {
     await _signedIn('usr_race', 'tok_race');
     final id = await _addExpense(1000);
 
-    final gate = Completer<void>();
+    final gate = Completer<void>(), inFlight = Completer<void>();
     final pushedAmounts = <int>[];
     final server = FakeV2Server();
     SyncService.instance.allowInTests = true;
@@ -82,13 +85,14 @@ void main() {
         for (final m in (jsonDecode(body!)['mutations'] as List).cast<Map<String, dynamic>>()) {
           if (m['entity'] == 'expense') pushedAmounts.add(m['data']['amount'] as int);
         }
+        if (pushedAmounts.isNotEmpty && !inFlight.isCompleted) inFlight.complete();
         if (!gate.isCompleted) await gate.future; // hold the first push "in flight"
       }
       return server.handle(method, uri, headers, body);
     };
 
     final firstFlush = SyncService.instance.flushPending(ignoreBackoff: true);
-    await Future<void>.delayed(const Duration(milliseconds: 100));
+    await inFlight.future;
 
     // User corrects the amount while the first push is still waiting on the network.
     final now = DateTime.now();
@@ -196,42 +200,51 @@ void main() {
     expect(await db.getPendingSyncCount(), greaterThan(0), reason: 'local changes are kept');
   });
 
-  test('signing in as a different account never absorbs the previous user\'s data', () async {
+  /// What "Sign out" did in earlier app versions: the data stayed on the phone.
+  Future<void> oldSignOut(SettingsProvider settings) async {
+    for (final key in ['auth_user_id', 'auth_email', 'auth_user_name', 'auth_pending_sync']) {
+      await db.setLocalMetaSetting(key, '');
+    }
+    await SecureCredentialStore.instance.deleteSecret('auth_token');
+    await settings.loadSettings();
+  }
+
+  test('data an earlier version left behind is locked for its owner, not shown to the next account', () async {
+    final folder = await Directory.systemTemp.createTemp('et_vault_');
+    LocalAccountVault.instance.testDirectory = folder;
+    addTearDown(() async {
+      LocalAccountVault.instance.testDirectory = null;
+      await folder.delete(recursive: true);
+    });
     final settings = await _signedIn('usr_alice', 'tok_alice');
     await _addExpense(12345, note: 'alice private');
-    await settings.clearUserSession();
+    await oldSignOut(settings);
 
-    AuthService.instance.customHttpPost =
-        (uri, headers, body) async => _authOk('usr_bob', 'bob@test.com', 'tok_bob');
-
-    final blocked = await AuthService.instance.login(
-      settingsProvider: settings,
-      email: 'bob@test.com',
-      password: 'Secret123',
-    );
-    expect(blocked.success, isFalse);
-    expect(blocked.requiresLocalDataReset, isTrue);
-    expect(settings.isAuthenticated, isFalse);
-
-    final allowed = await AuthService.instance.login(
-      settingsProvider: settings,
-      email: 'bob@test.com',
-      password: 'Secret123',
-      discardLocalData: true,
-    );
-    expect(allowed.success, isTrue);
-    final expenses = await db.getExpenses();
-    expect(expenses.where((e) => e.note == 'alice private'), isEmpty);
-    // The wipe was local-only: nothing of Alice's is queued to reach Bob's account.
+    AuthService.instance.customHttpPost = (uri, headers, body) async => _authOk('usr_bob', 'bob@test.com', 'tok_bob');
+    final bob = await AuthService.instance.login(settingsProvider: settings, email: 'bob@test.com', password: 'Secret123');
+    expect(bob.success, isTrue);
+    expect(await db.getExpenses(), isEmpty);
     final raw = await db.database;
-    expect(Sqflite.firstIntValue(await raw.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE op = 'delete'")), 0);
-    expect(Sqflite.firstIntValue(await raw.rawQuery("SELECT COUNT(*) FROM expenses WHERE note = 'alice private'")), 0);
+    // Nothing of Alice's is queued to reach Bob's account, not even as a deletion.
+    expect(Sqflite.firstIntValue(await raw.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE entity = 'expense' OR op = 'delete'")), 0);
+
+    AuthService.instance.customHttpPost = (uri, headers, body) async => _authOk('usr_alice', 'alice@test.com', 'tok_alice2');
+    final alice = await AuthService.instance.login(settingsProvider: settings, email: 'alice@test.com', password: 'Secret123');
+    expect(alice.success, isTrue);
+    expect((await db.getExpenses()).map((e) => e.note), ['alice private']);
+    expect(Sqflite.firstIntValue(await raw.rawQuery("SELECT COUNT(*) FROM sync_changes WHERE entity = 'expense'")), 1, reason: 'still waiting to be uploaded');
   });
 
   test('the same user signing back in keeps their local data', () async {
+    final folder = await Directory.systemTemp.createTemp('et_vault_');
+    LocalAccountVault.instance.testDirectory = folder;
+    addTearDown(() async {
+      LocalAccountVault.instance.testDirectory = null;
+      await folder.delete(recursive: true);
+    });
     final settings = await _signedIn('usr_carol', 'tok_carol');
     await _addExpense(999, note: 'carol');
-    await settings.clearUserSession();
+    await oldSignOut(settings);
 
     AuthService.instance.customHttpPost =
         (uri, headers, body) async => _authOk('usr_carol', 'usr_carol@test.com', 'tok_carol2');

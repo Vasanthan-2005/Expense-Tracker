@@ -126,143 +126,138 @@ class HistoricalMigrationService {
         importedExternal += extImported;
       }
 
-      await db.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
-      try {
-        // 2. Assign permanent UUID v7 where missing/invalid, preserve existing valid UUIDs, compute checksums.
-        final acctIdToUid = <int, String>{};
-        final catIdToUid = <int, String>{};
+      // 2. Assign permanent UUID v7 where missing/invalid, preserve existing valid UUIDs, compute checksums.
+      final acctIdToUid = <int, String>{};
+      final catIdToUid = <int, String>{};
 
-        for (final t in kSyncedTables) {
-          final rows = await db.query(t.table, orderBy: 'id ASC');
-          for (var i = 0; i < rows.length; i += batchSize) {
-            final slice = rows.sublist(i, i + batchSize > rows.length ? rows.length : i + batchSize);
-            await db.transaction((txn) async {
-              for (final r in slice) {
-                final id = r['id'] as int;
-                var uid = r['uid'] as String?;
-                if (!isUuid(uid)) {
-                  final stamp = (r['created_at'] as int?) ?? startedAt;
-                  uid = uuidV7(stamp);
-                  await txn.update(t.table, {'uid': uid}, where: 'id = ?', whereArgs: [id]);
-                  newlyAssignedUids++;
-                }
-                if (t.entity == 'account') acctIdToUid[id] = uid!;
-                if (t.entity == 'category') catIdToUid[id] = uid!;
+      for (final t in kSyncedTables) {
+        final rows = await db.query(t.table, orderBy: 'id ASC');
+        for (var i = 0; i < rows.length; i += batchSize) {
+          final slice = rows.sublist(i, i + batchSize > rows.length ? rows.length : i + batchSize);
+          await _withoutCapture(db, (txn) async {
+            for (final r in slice) {
+              final id = r['id'] as int;
+              var uid = r['uid'] as String?;
+              if (!isUuid(uid)) {
+                final stamp = (r['created_at'] as int?) ?? startedAt;
+                uid = uuidV7(stamp);
+                await txn.update(t.table, {'uid': uid}, where: 'id = ?', whereArgs: [id]);
+                newlyAssignedUids++;
               }
-            });
-          }
+              if (t.entity == 'account') acctIdToUid[id] = uid!;
+              if (t.entity == 'category') catIdToUid[id] = uid!;
+            }
+          });
         }
+      }
 
-        // 3. Validate business integrity + foreign keys, compute canonical SHA-256, quarantine malformed rows,
-        //    and queue any valid un-synced or un-verified record in controlled batches.
-        for (final t in kSyncedTables) {
-          final rows = await db.query(t.table, orderBy: 'id ASC');
-          for (var i = 0; i < rows.length; i += batchSize) {
-            final slice = rows.sublist(i, i + batchSize > rows.length ? rows.length : i + batchSize);
-            await db.transaction((txn) async {
-              for (final r in slice) {
-                final id = r['id'] as int;
-                final uid = r['uid'] as String;
-                final isDeleted = (r['is_deleted'] as int? ?? 0) == 1;
-                if (isDeleted) continue;
+      // 3. Validate business integrity + foreign keys, compute canonical SHA-256, quarantine malformed rows,
+      //    and queue any valid un-synced or un-verified record in controlled batches.
+      for (final t in kSyncedTables) {
+        final rows = await db.query(t.table, orderBy: 'id ASC');
+        for (var i = 0; i < rows.length; i += batchSize) {
+          final slice = rows.sublist(i, i + batchSize > rows.length ? rows.length : i + batchSize);
+          await _withoutCapture(db, (txn) async {
+            for (final r in slice) {
+              final id = r['id'] as int;
+              final uid = r['uid'] as String;
+              final isDeleted = (r['is_deleted'] as int? ?? 0) == 1;
+              if (isDeleted) continue;
 
-                final defect = _validateRecord(t.entity, r, acctIdToUid, catIdToUid);
-                if (defect != null) {
-                  quarantinedCount++;
-                  await _recordQuarantine(
-                    txn,
-                    sourceName: 'primary_sqlite:${t.table}',
-                    entity: t.entity,
-                    rawId: '$id',
-                    reason: defect,
-                    payload: r,
-                  );
-                  continue;
-                }
-
-                byEntity[t.entity] = (byEntity[t.entity] ?? 0) + 1;
-                final checksum = SyncChecksum.computeRecordChecksum(
-                  t.entity,
-                  r,
-                  accountUidById: acctIdToUid,
-                  categoryUidById: catIdToUid,
+              final defect = _validateRecord(t.entity, r, acctIdToUid, catIdToUid);
+              if (defect != null) {
+                quarantinedCount++;
+                await _recordQuarantine(
+                  txn,
+                  sourceName: 'primary_sqlite:${t.table}',
+                  entity: t.entity,
+                  rawId: '$id',
+                  reason: defect,
+                  payload: r,
                 );
-                if (r['checksum'] != checksum) {
-                  await txn.update(t.table, {'checksum': checksum}, where: 'id = ?', whereArgs: [id]);
-                }
-
-                final serverVer = (r['server_version'] as int?) ?? 0;
-                final lastSyncedChecksum = r['last_synced_checksum'] as String?;
-                final needsUpload = serverVer == 0 || lastSyncedChecksum == null || lastSyncedChecksum != checksum;
-                final isBuiltinDefault =
-                    (t.entity == 'account' && id <= 4) || (t.entity == 'category' && id <= 13);
-
-                if (needsUpload && (queueUnsyncedDefaults || !isBuiltinDefault)) {
-                  final queued = await _ensureChangeQueued(
-                    txn,
-                    entity: t.entity,
-                    uid: uid,
-                    localId: id,
-                    changedAt: (r['updated_at'] as int?) ?? (r['created_at'] as int?) ?? startedAt,
-                    legacy: true,
-                  );
-                  if (queued) queuedCount++;
-                  await txn.insert(
-                    'migration_items',
-                    {
-                      'run_id': runId,
-                      'source_name': 'primary_sqlite',
-                      'entity': t.entity,
-                      'uid': uid,
-                      'legacy_id': id,
-                      'checksum': checksum,
-                      'status': 'queued',
-                      'updated_at': DateTime.now().millisecondsSinceEpoch,
-                    },
-                    conflictAlgorithm: ConflictAlgorithm.replace,
-                  );
-                } else {
-                  alreadySynced++;
-                  await txn.insert(
-                    'migration_items',
-                    {
-                      'run_id': runId,
-                      'source_name': 'primary_sqlite',
-                      'entity': t.entity,
-                      'uid': uid,
-                      'legacy_id': id,
-                      'checksum': checksum,
-                      'status': 'verified',
-                      'updated_at': DateTime.now().millisecondsSinceEpoch,
-                    },
-                    conflictAlgorithm: ConflictAlgorithm.replace,
-                  );
-                }
+                continue;
               }
-            });
-          }
-        }
 
-        // 4. Synced settings
-        final settingsRows = await db.query(
-          'settings',
-          where: 'key IN (${List.filled(kSyncedSettingKeys.length, '?').join(',')})',
-          whereArgs: kSyncedSettingKeys,
-        );
-        for (final s in settingsRows) {
-          final key = s['key'] as String;
-          byEntity['setting'] = (byEntity['setting'] ?? 0) + 1;
-          final queued = await _ensureChangeQueued(
-            db,
-            entity: 'setting',
-            uid: key,
-            changedAt: startedAt,
-            legacy: true,
-          );
-          if (queued) queuedCount++;
+              byEntity[t.entity] = (byEntity[t.entity] ?? 0) + 1;
+              final checksum = SyncChecksum.computeRecordChecksum(
+                t.entity,
+                r,
+                accountUidById: acctIdToUid,
+                categoryUidById: catIdToUid,
+              );
+              if (r['checksum'] != checksum) {
+                await txn.update(t.table, {'checksum': checksum}, where: 'id = ?', whereArgs: [id]);
+              }
+
+              final serverVer = (r['server_version'] as int?) ?? 0;
+              final lastSyncedChecksum = r['last_synced_checksum'] as String?;
+              final needsUpload = serverVer == 0 || lastSyncedChecksum == null || lastSyncedChecksum != checksum;
+              final isBuiltinDefault =
+                  (t.entity == 'account' && id <= 4) || (t.entity == 'category' && id <= 13);
+
+              if (needsUpload && (queueUnsyncedDefaults || !isBuiltinDefault)) {
+                final queued = await _ensureChangeQueued(
+                  txn,
+                  entity: t.entity,
+                  uid: uid,
+                  localId: id,
+                  changedAt: (r['updated_at'] as int?) ?? (r['created_at'] as int?) ?? startedAt,
+                  legacy: true,
+                );
+                if (queued) queuedCount++;
+                await txn.insert(
+                  'migration_items',
+                  {
+                    'run_id': runId,
+                    'source_name': 'primary_sqlite',
+                    'entity': t.entity,
+                    'uid': uid,
+                    'legacy_id': id,
+                    'checksum': checksum,
+                    'status': 'queued',
+                    'updated_at': DateTime.now().millisecondsSinceEpoch,
+                  },
+                  conflictAlgorithm: ConflictAlgorithm.replace,
+                );
+              } else {
+                alreadySynced++;
+                await txn.insert(
+                  'migration_items',
+                  {
+                    'run_id': runId,
+                    'source_name': 'primary_sqlite',
+                    'entity': t.entity,
+                    'uid': uid,
+                    'legacy_id': id,
+                    'checksum': checksum,
+                    'status': 'verified',
+                    'updated_at': DateTime.now().millisecondsSinceEpoch,
+                  },
+                  conflictAlgorithm: ConflictAlgorithm.replace,
+                );
+              }
+            }
+          });
         }
-      } finally {
-        await db.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+      }
+
+      // 4. Synced settings
+      final settingsRows = await db.query(
+        'settings',
+        where: 'key IN (${List.filled(kSyncedSettingKeys.length, '?').join(',')})',
+        whereArgs: kSyncedSettingKeys,
+      );
+      for (final s in settingsRows) {
+        final key = s['key'] as String;
+        byEntity['setting'] = (byEntity['setting'] ?? 0) + 1;
+        final queued = await _ensureChangeQueued(
+          db,
+          entity: 'setting',
+          uid: key,
+          changedAt: startedAt,
+          legacy: true,
+        );
+        if (queued) queuedCount++;
       }
 
       final totalIdentified = byEntity.values.fold<int>(0, (sum, v) => sum + v);
@@ -312,9 +307,8 @@ class HistoricalMigrationService {
   /// Ensures all local dependencies (accounts & categories) for pending transactions are queued,
   /// preventing foreign-key starvation in multi-batch offline migrations.
   static Future<void> ensureReferencedEntitiesQueued(Database db) async {
-    await db.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
-    try {
-      final pending = await db.query(
+    await db.transaction((txn) async {
+      final pending = await txn.query(
         'sync_changes',
         where: "status IN ('pending', 'failed', 'retry') AND op = 'upsert' AND entity IN ('expense', 'income', 'transfer')",
       );
@@ -330,7 +324,7 @@ class HistoricalMigrationService {
             : ent == 'income'
                 ? 'incomes'
                 : 'transfers';
-        final rows = await db.query(tbl, where: 'uid = ?', whereArgs: [uid], limit: 1);
+        final rows = await txn.query(tbl, where: 'uid = ?', whereArgs: [uid], limit: 1);
         if (rows.isEmpty) continue;
         final r = rows.first;
         if (ent == 'expense') {
@@ -346,10 +340,10 @@ class HistoricalMigrationService {
       }
 
       for (final acctId in neededAccounts) {
-        final rows = await db.query('accounts', where: 'id = ?', whereArgs: [acctId], limit: 1);
+        final rows = await txn.query('accounts', where: 'id = ?', whereArgs: [acctId], limit: 1);
         if (rows.isNotEmpty && ((rows.first['server_version'] as int?) ?? 0) == 0) {
           await _ensureChangeQueued(
-            db,
+            txn,
             entity: 'account',
             uid: rows.first['uid'] as String,
             localId: acctId,
@@ -359,10 +353,10 @@ class HistoricalMigrationService {
         }
       }
       for (final catId in neededCategories) {
-        final rows = await db.query('categories', where: 'id = ?', whereArgs: [catId], limit: 1);
+        final rows = await txn.query('categories', where: 'id = ?', whereArgs: [catId], limit: 1);
         if (rows.isNotEmpty && ((rows.first['server_version'] as int?) ?? 0) == 0) {
           await _ensureChangeQueued(
-            db,
+            txn,
             entity: 'category',
             uid: rows.first['uid'] as String,
             localId: catId,
@@ -371,10 +365,21 @@ class HistoricalMigrationService {
           );
         }
       }
-    } finally {
-      await db.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
-    }
+    });
   }
+
+  /// Runs [change] without the triggers recording it as the user's own edits. The
+  /// switch is only ever on inside a transaction: outside one, anything entered at
+  /// that moment (or by the floating bubble) would silently never be uploaded.
+  static Future<void> _withoutCapture(Database db, Future<void> Function(Transaction txn) change) =>
+      db.transaction((txn) async {
+        await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
+        try {
+          await change(txn);
+        } finally {
+          await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+        }
+      });
 
   static Future<int> _importFromExternalSqlite(
     Database targetDb, {
@@ -389,181 +394,183 @@ class HistoricalMigrationService {
           .map((e) => e['name'] as String)
           .toSet();
 
-      await targetDb.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
-      try {
-        final extAcctIdToLocal = <int, int>{};
-        final extCatIdToLocal = <int, int>{};
+      final source = extDb;
+      await _withoutCapture(targetDb, (txn) async {
+        try {
+          final extAcctIdToLocal = <int, int>{};
+          final extCatIdToLocal = <int, int>{};
 
-        if (tables.contains('accounts')) {
-          for (final a in await extDb.query('accounts', orderBy: 'id ASC')) {
-            final name = (a['name'] as String?)?.trim() ?? '';
-            if (name.isEmpty) {
-              onQuarantine();
-              await _recordQuarantine(
-                targetDb,
-                sourceName: extPath,
-                entity: 'account',
-                rawId: '${a['id']}',
-                reason: 'missing_account_name',
-                payload: a,
-              );
-              continue;
+          if (tables.contains('accounts')) {
+            for (final a in await source.query('accounts', orderBy: 'id ASC')) {
+              final name = (a['name'] as String?)?.trim() ?? '';
+              if (name.isEmpty) {
+                onQuarantine();
+                await _recordQuarantine(
+                  txn,
+                  sourceName: extPath,
+                  entity: 'account',
+                  rawId: '${a['id']}',
+                  reason: 'missing_account_name',
+                  payload: a,
+                );
+                continue;
+              }
+              final extUid = a['uid'] as String?;
+              final byUid = isUuid(extUid)
+                  ? await txn.query('accounts', where: 'uid = ?', whereArgs: [extUid], limit: 1)
+                  : <Map<String, Object?>>[];
+              final byName = byUid.isEmpty
+                  ? await txn.query('accounts', where: 'LOWER(name) = ?', whereArgs: [name.toLowerCase()], limit: 1)
+                  : <Map<String, Object?>>[];
+              if (byUid.isNotEmpty) {
+                extAcctIdToLocal[a['id'] as int] = byUid.first['id'] as int;
+              } else if (byName.isNotEmpty) {
+                extAcctIdToLocal[a['id'] as int] = byName.first['id'] as int;
+              } else {
+                final copy = Map<String, dynamic>.from(a)..remove('id');
+                copy['uid'] = isUuid(extUid) ? extUid : uuidV7((a['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
+                copy['server_version'] = 0;
+                final newId = await txn.insert('accounts', copy);
+                extAcctIdToLocal[a['id'] as int] = newId;
+                imported++;
+              }
             }
-            final extUid = a['uid'] as String?;
-            final byUid = isUuid(extUid)
-                ? await targetDb.query('accounts', where: 'uid = ?', whereArgs: [extUid], limit: 1)
-                : <Map<String, Object?>>[];
-            final byName = byUid.isEmpty
-                ? await targetDb.query('accounts', where: 'LOWER(name) = ?', whereArgs: [name.toLowerCase()], limit: 1)
-                : <Map<String, Object?>>[];
-            if (byUid.isNotEmpty) {
-              extAcctIdToLocal[a['id'] as int] = byUid.first['id'] as int;
-            } else if (byName.isNotEmpty) {
-              extAcctIdToLocal[a['id'] as int] = byName.first['id'] as int;
-            } else {
-              final copy = Map<String, dynamic>.from(a)..remove('id');
-              copy['uid'] = isUuid(extUid) ? extUid : uuidV7((a['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
+          }
+
+          if (tables.contains('categories')) {
+            for (final c in await source.query('categories', orderBy: 'id ASC')) {
+              final name = (c['name'] as String?)?.trim() ?? '';
+              if (name.isEmpty) {
+                onQuarantine();
+                await _recordQuarantine(
+                  txn,
+                  sourceName: extPath,
+                  entity: 'category',
+                  rawId: '${c['id']}',
+                  reason: 'missing_category_name',
+                  payload: c,
+                );
+                continue;
+              }
+              final extUid = c['uid'] as String?;
+              final type = (c['type'] as String?) ?? 'expense';
+              final byUid = isUuid(extUid)
+                  ? await txn.query('categories', where: 'uid = ?', whereArgs: [extUid], limit: 1)
+                  : <Map<String, Object?>>[];
+              final byName = byUid.isEmpty
+                  ? await txn.query('categories', where: 'LOWER(name) = ? AND type = ?', whereArgs: [name.toLowerCase(), type], limit: 1)
+                  : <Map<String, Object?>>[];
+              if (byUid.isNotEmpty) {
+                extCatIdToLocal[c['id'] as int] = byUid.first['id'] as int;
+              } else if (byName.isNotEmpty) {
+                extCatIdToLocal[c['id'] as int] = byName.first['id'] as int;
+              } else {
+                final copy = Map<String, dynamic>.from(c)..remove('id');
+                copy['uid'] = isUuid(extUid) ? extUid : uuidV7((c['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
+                copy['updated_at'] ??= copy['created_at'] ?? DateTime.now().millisecondsSinceEpoch;
+                copy['server_version'] = 0;
+                final newId = await txn.insert('categories', copy);
+                extCatIdToLocal[c['id'] as int] = newId;
+                imported++;
+              }
+            }
+          }
+
+          if (tables.contains('expenses')) {
+            for (final e in await source.query('expenses', orderBy: 'id ASC')) {
+              final mappedCat = extCatIdToLocal[e['category_id'] as int?];
+              final mappedAcct = e['account_id'] != null ? extAcctIdToLocal[e['account_id'] as int] : null;
+              if (mappedCat == null || (e['account_id'] != null && mappedAcct == null)) {
+                onQuarantine();
+                await _recordQuarantine(
+                  txn,
+                  sourceName: extPath,
+                  entity: 'expense',
+                  rawId: '${e['id']}',
+                  reason: 'orphaned_foreign_key_reference',
+                  payload: e,
+                );
+                continue;
+              }
+              final extUid = e['uid'] as String?;
+              if (isUuid(extUid)) {
+                final dup = await txn.query('expenses', where: 'uid = ?', whereArgs: [extUid], limit: 1);
+                if (dup.isNotEmpty) continue;
+              }
+              final copy = Map<String, dynamic>.from(e)..remove('id');
+              copy['category_id'] = mappedCat;
+              if (mappedAcct != null) copy['account_id'] = mappedAcct;
+              copy['uid'] = isUuid(extUid) ? extUid : uuidV7((e['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
               copy['server_version'] = 0;
-              final newId = await targetDb.insert('accounts', copy);
-              extAcctIdToLocal[a['id'] as int] = newId;
+              await txn.insert('expenses', copy);
               imported++;
             }
           }
-        }
 
-        if (tables.contains('categories')) {
-          for (final c in await extDb.query('categories', orderBy: 'id ASC')) {
-            final name = (c['name'] as String?)?.trim() ?? '';
-            if (name.isEmpty) {
-              onQuarantine();
-              await _recordQuarantine(
-                targetDb,
-                sourceName: extPath,
-                entity: 'category',
-                rawId: '${c['id']}',
-                reason: 'missing_category_name',
-                payload: c,
-              );
-              continue;
-            }
-            final extUid = c['uid'] as String?;
-            final type = (c['type'] as String?) ?? 'expense';
-            final byUid = isUuid(extUid)
-                ? await targetDb.query('categories', where: 'uid = ?', whereArgs: [extUid], limit: 1)
-                : <Map<String, Object?>>[];
-            final byName = byUid.isEmpty
-                ? await targetDb.query('categories', where: 'LOWER(name) = ? AND type = ?', whereArgs: [name.toLowerCase(), type], limit: 1)
-                : <Map<String, Object?>>[];
-            if (byUid.isNotEmpty) {
-              extCatIdToLocal[c['id'] as int] = byUid.first['id'] as int;
-            } else if (byName.isNotEmpty) {
-              extCatIdToLocal[c['id'] as int] = byName.first['id'] as int;
-            } else {
-              final copy = Map<String, dynamic>.from(c)..remove('id');
-              copy['uid'] = isUuid(extUid) ? extUid : uuidV7((c['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
-              copy['updated_at'] ??= copy['created_at'] ?? DateTime.now().millisecondsSinceEpoch;
+          if (tables.contains('incomes')) {
+            for (final i in await source.query('incomes', orderBy: 'id ASC')) {
+              final mappedAcct = extAcctIdToLocal[i['account_id'] as int?];
+              if (mappedAcct == null) {
+                onQuarantine();
+                await _recordQuarantine(
+                  txn,
+                  sourceName: extPath,
+                  entity: 'income',
+                  rawId: '${i['id']}',
+                  reason: 'orphaned_account_reference',
+                  payload: i,
+                );
+                continue;
+              }
+              final extUid = i['uid'] as String?;
+              if (isUuid(extUid)) {
+                final dup = await txn.query('incomes', where: 'uid = ?', whereArgs: [extUid], limit: 1);
+                if (dup.isNotEmpty) continue;
+              }
+              final copy = Map<String, dynamic>.from(i)..remove('id');
+              copy['account_id'] = mappedAcct;
+              if (i['category_id'] != null) copy['category_id'] = extCatIdToLocal[i['category_id'] as int];
+              copy['uid'] = isUuid(extUid) ? extUid : uuidV7((i['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
               copy['server_version'] = 0;
-              final newId = await targetDb.insert('categories', copy);
-              extCatIdToLocal[c['id'] as int] = newId;
+              await txn.insert('incomes', copy);
               imported++;
             }
           }
-        }
 
-        if (tables.contains('expenses')) {
-          for (final e in await extDb.query('expenses', orderBy: 'id ASC')) {
-            final mappedCat = extCatIdToLocal[e['category_id'] as int?];
-            final mappedAcct = e['account_id'] != null ? extAcctIdToLocal[e['account_id'] as int] : null;
-            if (mappedCat == null || (e['account_id'] != null && mappedAcct == null)) {
-              onQuarantine();
-              await _recordQuarantine(
-                targetDb,
-                sourceName: extPath,
-                entity: 'expense',
-                rawId: '${e['id']}',
-                reason: 'orphaned_foreign_key_reference',
-                payload: e,
-              );
-              continue;
+          if (tables.contains('transfers')) {
+            for (final tr in await source.query('transfers', orderBy: 'id ASC')) {
+              final mappedFrom = extAcctIdToLocal[tr['from_account_id'] as int?];
+              final mappedTo = extAcctIdToLocal[tr['to_account_id'] as int?];
+              if (mappedFrom == null || mappedTo == null || mappedFrom == mappedTo) {
+                onQuarantine();
+                await _recordQuarantine(
+                  txn,
+                  sourceName: extPath,
+                  entity: 'transfer',
+                  rawId: '${tr['id']}',
+                  reason: 'orphaned_or_invalid_transfer_accounts',
+                  payload: tr,
+                );
+                continue;
+              }
+              final extUid = tr['uid'] as String?;
+              if (isUuid(extUid)) {
+                final dup = await txn.query('transfers', where: 'uid = ?', whereArgs: [extUid], limit: 1);
+                if (dup.isNotEmpty) continue;
+              }
+              final copy = Map<String, dynamic>.from(tr)..remove('id');
+              copy['from_account_id'] = mappedFrom;
+              copy['to_account_id'] = mappedTo;
+              copy['uid'] = isUuid(extUid) ? extUid : uuidV7((tr['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
+              copy['server_version'] = 0;
+              await txn.insert('transfers', copy);
+              imported++;
             }
-            final extUid = e['uid'] as String?;
-            if (isUuid(extUid)) {
-              final dup = await targetDb.query('expenses', where: 'uid = ?', whereArgs: [extUid], limit: 1);
-              if (dup.isNotEmpty) continue;
-            }
-            final copy = Map<String, dynamic>.from(e)..remove('id');
-            copy['category_id'] = mappedCat;
-            if (mappedAcct != null) copy['account_id'] = mappedAcct;
-            copy['uid'] = isUuid(extUid) ? extUid : uuidV7((e['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
-            copy['server_version'] = 0;
-            await targetDb.insert('expenses', copy);
-            imported++;
           }
+        } catch (_) {
+          // An unreadable row or table: what was imported so far is kept.
         }
-
-        if (tables.contains('incomes')) {
-          for (final i in await extDb.query('incomes', orderBy: 'id ASC')) {
-            final mappedAcct = extAcctIdToLocal[i['account_id'] as int?];
-            if (mappedAcct == null) {
-              onQuarantine();
-              await _recordQuarantine(
-                targetDb,
-                sourceName: extPath,
-                entity: 'income',
-                rawId: '${i['id']}',
-                reason: 'orphaned_account_reference',
-                payload: i,
-              );
-              continue;
-            }
-            final extUid = i['uid'] as String?;
-            if (isUuid(extUid)) {
-              final dup = await targetDb.query('incomes', where: 'uid = ?', whereArgs: [extUid], limit: 1);
-              if (dup.isNotEmpty) continue;
-            }
-            final copy = Map<String, dynamic>.from(i)..remove('id');
-            copy['account_id'] = mappedAcct;
-            if (i['category_id'] != null) copy['category_id'] = extCatIdToLocal[i['category_id'] as int];
-            copy['uid'] = isUuid(extUid) ? extUid : uuidV7((i['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
-            copy['server_version'] = 0;
-            await targetDb.insert('incomes', copy);
-            imported++;
-          }
-        }
-
-        if (tables.contains('transfers')) {
-          for (final tr in await extDb.query('transfers', orderBy: 'id ASC')) {
-            final mappedFrom = extAcctIdToLocal[tr['from_account_id'] as int?];
-            final mappedTo = extAcctIdToLocal[tr['to_account_id'] as int?];
-            if (mappedFrom == null || mappedTo == null || mappedFrom == mappedTo) {
-              onQuarantine();
-              await _recordQuarantine(
-                targetDb,
-                sourceName: extPath,
-                entity: 'transfer',
-                rawId: '${tr['id']}',
-                reason: 'orphaned_or_invalid_transfer_accounts',
-                payload: tr,
-              );
-              continue;
-            }
-            final extUid = tr['uid'] as String?;
-            if (isUuid(extUid)) {
-              final dup = await targetDb.query('transfers', where: 'uid = ?', whereArgs: [extUid], limit: 1);
-              if (dup.isNotEmpty) continue;
-            }
-            final copy = Map<String, dynamic>.from(tr)..remove('id');
-            copy['from_account_id'] = mappedFrom;
-            copy['to_account_id'] = mappedTo;
-            copy['uid'] = isUuid(extUid) ? extUid : uuidV7((tr['created_at'] as int?) ?? DateTime.now().millisecondsSinceEpoch);
-            copy['server_version'] = 0;
-            await targetDb.insert('transfers', copy);
-            imported++;
-          }
-        }
-      } finally {
-        await targetDb.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
-      }
+      });
     } catch (_) {
       // Malformed / unreadable external DB should not abort scanning primary DB.
     } finally {

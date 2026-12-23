@@ -70,6 +70,12 @@ class SyncStatusInfo {
   final bool isSyncing;
   final bool waitingForNetwork;
   final bool sessionExpired;
+
+  /// The server is starting up: nothing went wrong.
+  final bool serverWakingUp;
+
+  /// Everything in the account's cloud copy has been fetched to this phone once.
+  final bool restored;
   final SyncPhase phase;
   final DateTime? lastSyncAt;
   final DateTime? lastVerifiedAt;
@@ -94,6 +100,8 @@ class SyncStatusInfo {
     this.isSyncing = false,
     this.waitingForNetwork = false,
     this.sessionExpired = false,
+    this.serverWakingUp = false,
+    this.restored = true,
     this.phase = SyncPhase.pending,
     this.lastSyncAt,
     this.lastVerifiedAt,
@@ -105,21 +113,16 @@ class SyncStatusInfo {
     this.lastError,
   });
 
+  /// The last attempt ended in an error that waiting for a connection does not explain.
+  bool get _lastAttemptFailed => lastError != null && lastError!.isNotEmpty && !waitingForNetwork && !serverWakingUp;
+
+  /// Synced, Syncing, Pending or Failed. "Synced" is shown only once the server has
+  /// confirmed that it holds every record on this phone.
   String get statusText {
-    switch (phase) {
-      case SyncPhase.pending:
-        return 'Pending';
-      case SyncPhase.synchronising:
-        return 'Synchronising';
-      case SyncPhase.partiallySynchronised:
-        return 'Partially synchronised';
-      case SyncPhase.failed:
-        return 'Failed';
-      case SyncPhase.verificationRequired:
-        return 'Verification required';
-      case SyncPhase.fullySynchronised:
-        return 'Fully synchronised';
-    }
+    if (isSyncing || phase == SyncPhase.synchronising) return 'Syncing';
+    if (sessionExpired || failedCount > 0 || deadLetterCount > 0 || quarantinedCount > 0 || conflictCount > 0) return 'Failed';
+    if ((pendingCount > 0 || !restored) && _lastAttemptFailed) return 'Failed';
+    return phase == SyncPhase.fullySynchronised && restored ? 'Synced' : 'Pending';
   }
 
   /// Never reports 100% unless all verification checks pass cleanly.
@@ -144,26 +147,21 @@ class SyncStatusInfo {
   /// One-line state for settings & banners.
   String get label {
     if (sessionExpired) return 'Sign in again to resume sync';
-    if (isSyncing) return 'Synchronising…';
-    if (failedCount > 0 || deadLetterCount > 0) {
-      final n = failedCount + deadLetterCount;
-      return 'Failed · $n change${n == 1 ? '' : 's'} need attention';
-    }
-    if (conflictCount > 0) {
-      return 'Partially synchronised · $conflictCount conflict${conflictCount == 1 ? '' : 's'}';
-    }
-    if (pendingCount > 0) {
-      if (waitingForNetwork) {
-        return 'Pending · $pendingCount saved locally · waiting for connection';
-      }
-      if (lastError != null && lastError!.isNotEmpty) {
-        return 'Pending · $pendingCount waiting · $lastError';
-      }
-      return 'Pending · $pendingCount saved locally · waiting to sync';
-    }
-    if (phase == SyncPhase.fullySynchronised) return 'Fully synchronised';
-    if (lastSyncAt == null) return 'Pending · Not synced yet';
-    return 'Verification required';
+    String records(int n) => '$n change${n == 1 ? '' : 's'}';
+    final detail = switch (statusText) {
+      'Syncing' => restored ? null : 'restoring your data',
+      'Failed' when failedCount > 0 => '${records(failedCount)} need attention',
+      'Failed' when conflictCount > 0 => '${records(conflictCount)} also edited elsewhere, choose which to keep',
+      'Failed' when !restored => "your data isn't restored yet. $lastError",
+      'Failed' when pendingCount > 0 => '${records(pendingCount)} saved on this phone. $lastError',
+      'Failed' => 'some records need attention',
+      'Pending' when !restored => waitingForNetwork ? 'your data is restored when there is a connection' : 'restoring your data',
+      'Pending' when pendingCount > 0 =>
+        '${records(pendingCount)} saved on this phone · ${waitingForNetwork ? 'waiting for connection' : (serverWakingUp ? 'server is starting' : 'waiting to sync')}',
+      'Pending' => lastSyncAt == null ? 'not synced yet' : 'checking the cloud copy',
+      _ => null,
+    };
+    return detail == null ? statusText : '$statusText · $detail';
   }
 
   SyncStatusInfo copyWith({
@@ -180,6 +178,8 @@ class SyncStatusInfo {
     bool? isSyncing,
     bool? waitingForNetwork,
     bool? sessionExpired,
+    bool? serverWakingUp,
+    bool? restored,
     SyncPhase? phase,
     DateTime? lastSyncAt,
     DateTime? lastVerifiedAt,
@@ -205,6 +205,8 @@ class SyncStatusInfo {
       isSyncing: isSyncing ?? this.isSyncing,
       waitingForNetwork: waitingForNetwork ?? this.waitingForNetwork,
       sessionExpired: sessionExpired ?? this.sessionExpired,
+      serverWakingUp: serverWakingUp ?? this.serverWakingUp,
+      restored: restored ?? this.restored,
       phase: phase ?? this.phase,
       lastSyncAt: lastSyncAt ?? this.lastSyncAt,
       lastVerifiedAt: lastVerifiedAt ?? this.lastVerifiedAt,
@@ -366,6 +368,71 @@ class SyncService with ChangeNotifier {
 
   bool get _isBlockedInTestEnv => !kIsWeb && !allowInTests && Platform.environment.containsKey('FLUTTER_TEST');
 
+  /// Goes up whenever records arrive from the cloud, so open screens can reload.
+  final ValueNotifier<int> dataRevision = ValueNotifier(0);
+  bool _paused = false;
+
+  /// Runs [change] while no sync is running or can start: the data on this phone
+  /// changes hands. Afterwards the status starts afresh for whoever is signed in.
+  Future<T> whilePaused<T>(Future<T> Function() change) async {
+    _paused = true;
+    _debounceTimer?.cancel();
+    _retryTimer?.cancel();
+    try {
+      while (_inflight != null) {
+        try {
+          await _inflight;
+        } catch (_) {}
+      }
+      return await change();
+    } finally {
+      _paused = false;
+      _rejectedAuthToken = null;
+      _missingToken = false;
+      _serverWakingUp = false;
+      _lastVerifyAttemptMs = null;
+      _status = const SyncStatusInfo();
+      await refreshStatus();
+      dataRevision.value++;
+    }
+  }
+
+  /// Uploads everything and has the server confirm it holds every record.
+  Future<SyncPushOutcome> uploadAndVerify() async {
+    final helper = DatabaseHelper.instance;
+    SyncPushOutcome notYet(String message, {int missing = 0}) {
+      final s = _status;
+      return SyncPushOutcome(
+        ok: false,
+        isOffline: s.waitingForNetwork,
+        remainingCount: max(1, s.pendingCount + s.failedCount + s.conflictCount + missing),
+        failedCount: s.failedCount,
+        message: message,
+      );
+    }
+
+    if (!await helper.hasExistingLocalUserData() && await helper.getOpenChangeCount() == 0) {
+      return const SyncPushOutcome(ok: true, message: 'Nothing to upload.');
+    }
+    var sent = await flushPendingDetailed(ignoreBackoff: true);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (!sent.ok || await helper.getOpenChangeCount() > 0) return notYet(sent.ok ? _status.label : sent.message);
+      final IntegrityReport report;
+      try {
+        report = await integrityReport();
+      } catch (e) {
+        return notYet(e is _HttpFailure ? e.message : 'The cloud copy could not be checked. Try again.');
+      }
+      if (report.healthy) return const SyncPushOutcome(ok: true, message: 'Everything is in the cloud.');
+      if (report.missingOnServer.isEmpty || attempt > 0) {
+        return notYet('Some records do not match the cloud copy yet.', missing: report.localRecords - report.verified);
+      }
+      await _requeue(report.missingOnServer);
+      sent = await flushPendingDetailed(ignoreBackoff: true);
+    }
+    return notYet(sent.message);
+  }
+
   void start() {
     if (_isBlockedInTestEnv || _isStarted) return;
     _isStarted = true;
@@ -395,6 +462,7 @@ class SyncService with ChangeNotifier {
     customHttp = null;
     clock = () => DateTime.now().millisecondsSinceEpoch;
     _isSyncing = false;
+    _paused = false;
     _inflight = null;
     _changedInCycle = false;
     _lastVerifyAttemptMs = null;
@@ -476,6 +544,9 @@ class SyncService with ChangeNotifier {
       final migMigrated = (mig?['migrated_count'] as int?) ?? verifiedCount;
       final migVerified = (mig?['verified_count'] as int?) ?? verifiedCount;
 
+      final signedIn = ((await helper.getSettingValue('auth_user_id')) ?? '').isNotEmpty;
+      final restored = !signedIn || await helper.getSettingValue('sync_v2_bootstrapped') == 'true';
+
       final phase = _computePhase(
         isSyncing: _isSyncing,
         pending: pending,
@@ -500,6 +571,8 @@ class SyncService with ChangeNotifier {
         verifiedCount: verifiedCount,
         totalLocalRecords: totalLocal,
         phase: phase,
+        restored: restored,
+        serverWakingUp: _serverWakingUp,
         sessionExpired: sessionExpired,
         lastSyncAt: lastSyncAt,
         lastVerifiedAt: lastVerifiedAt,
@@ -539,24 +612,25 @@ class SyncService with ChangeNotifier {
   /// After a failed run, tries again as soon as the first change is due.
   Future<void> _scheduleRetry() async {
     _retryTimer?.cancel();
-    if (!_isStarted || sessionExpired || _cloudSyncDisabled || _status.pendingCount == 0) return;
+    if (!_isStarted || _paused || sessionExpired || _cloudSyncDisabled || (_status.pendingCount == 0 && _status.restored)) return;
     final db = await DatabaseHelper.instance.database;
     final due = Sqflite.firstIntValue(
       await db.rawQuery("SELECT MIN(next_attempt_at) FROM sync_changes WHERE status IN ('pending', 'retry')"),
     );
-    if (due == null || !_isStarted) return;
-    _retryTimer = Timer(Duration(milliseconds: (due - clock()).clamp(3000, 60000)), () => unawaited(flushPending()));
+    if (!_isStarted) return;
+    _retryTimer = Timer(Duration(milliseconds: ((due ?? clock() + 15000) - clock()).clamp(3000, 60000)), () => unawaited(flushPending()));
   }
 
   Future<bool>? _inflight;
   bool _lastResult = false;
 
   Future<bool> flushPending({bool ignoreBackoff = false}) async {
-    if (kIsWeb || _isBlockedInTestEnv) return false;
+    if (kIsWeb || _isBlockedInTestEnv || _paused) return false;
     while (_inflight != null) {
       await _inflight;
       if (!ignoreBackoff) return _lastResult;
     }
+    if (_paused) return false;
     final run = _flush(ignoreBackoff);
     _inflight = run;
     try {
@@ -793,6 +867,14 @@ class SyncService with ChangeNotifier {
     }
     final baseUrl = _cleanBaseUrl(settings.backendUrl);
 
+    // Last line of defence: one account's data is never sent with another's sign-in.
+    final owner = await helper.getSettingValue('auth_owner_user_id') ?? '';
+    final signedInAs = settings.authUserId ?? '';
+    if (owner.isNotEmpty && signedInAs.isNotEmpty && owner != signedInAs) {
+      _status = _status.copyWith(lastError: 'The data on this phone belongs to another account.', waitingForNetwork: false);
+      return false;
+    }
+
     if (await helper.getSettingValue('auth_pending_sync') == 'register') {
       var reg = await AuthService.instance.completePendingRegistrationDetailed(baseUrl);
       if (!reg.done && ignoreBackoff && reg.statusCode != null && reg.statusCode! >= 500) {
@@ -874,7 +956,7 @@ class SyncService with ChangeNotifier {
           if (_verificationDue(ignoreBackoff)) {
             _lastVerifyAttemptMs = clock();
             try {
-              _lastVerifyOk = await _verifyPersistedState(baseUrl, token);
+              _lastVerifyOk = await _verifyAndRepair(baseUrl, token);
             } on _HttpFailure {
               _lastVerifyOk = false; // the sync itself succeeded; compare again later
             }
@@ -1438,7 +1520,7 @@ class SyncService with ChangeNotifier {
     for (var page = 0; page < 500; page++) {
       final q = <String>['limit=500'];
       if (cursor != null && cursor.isNotEmpty) q.add('cursor=${Uri.encodeQueryComponent(cursor)}');
-      if (first && cursor != null) q.add('resume=1');
+      if (first && cursor != null && cursor.isNotEmpty) q.add('resume=1');
       first = false;
       final res = await _request('GET', '$baseUrl/api/sync/v2/pull?${q.join('&')}', token, null);
       final changes = ((res['changes'] as List?) ?? const []).whereType<Map>().map((m) => m.cast<String, Object?>()).toList();
@@ -1462,6 +1544,7 @@ class SyncService with ChangeNotifier {
           await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
         }
       });
+      if (changes.isNotEmpty) dataRevision.value++;
       cursor = res['cursor'] as String? ?? cursor;
       if (res['hasMore'] != true) return true;
     }
@@ -1757,15 +1840,62 @@ class SyncService with ChangeNotifier {
     return out;
   }
 
-  Future<bool> _verifyPersistedState(String baseUrl, String token) async {
+  /// Compares this phone with the server; what is missing on one side is sent or
+  /// fetched again once. A failed comparison takes "Synced" back.
+  Future<bool> _verifyAndRepair(String baseUrl, String token) async {
+    final helper = DatabaseHelper.instance;
+    for (var attempt = 0; ; attempt++) {
+      final res = await _verifyPersistedState(baseUrl, token);
+      if (res == null) return false; // a server without this check
+      List<String> keys(String field) => [for (final k in (res[field] as List?) ?? const []) '$k'];
+      final notHere = keys('missingOnClient');
+      // A record that is waiting or was rejected is missing for a known reason.
+      final open = {
+        for (final r in await (await helper.database).query('sync_changes', columns: ['entity', 'uid'])) '${r['entity']}:${r['uid']}',
+      };
+      final missing = keys('missingOnServer').where((k) => !open.contains(k)).toList();
+      _status = _status.copyWith(missingCount: missing.length);
+      if (res['fullyVerified'] == true) return true;
+      final edited = attempt > 0 ? const <String>[] : await _unrecordedEdits(res['checksumMismatch']);
+      if (attempt > 0 || (missing.isEmpty && notHere.isEmpty && edited.isEmpty)) {
+        await helper.setLocalMetaSetting('sync_last_verified_at', '');
+        return false;
+      }
+      if (missing.isNotEmpty || edited.isNotEmpty) {
+        await _requeue(missing);
+        await _requeue(edited, onServer: true);
+        await _pushAll(baseUrl, token, ignoreBackoff: true);
+      }
+      if (notHere.isNotEmpty) await helper.setLocalMetaSetting('sync_v2_cursor', '');
+      await _pullAll(baseUrl, token);
+    }
+  }
+
+  /// Records that differ from the cloud because they were edited here without the
+  /// edit being recorded for upload (possible in earlier versions).
+  Future<List<String>> _unrecordedEdits(Object? mismatches) async {
+    final keys = {for (final m in (mismatches as List?) ?? const []) if (m is Map) '${m['key']}'};
+    if (keys.isEmpty) return const [];
+    final db = await DatabaseHelper.instance.database;
+    return [
+      for (final r in await _collectLocalVerificationPayload(db))
+        if (keys.contains('${r['entity']}:${r['uid']}') &&
+            r['pending'] == false &&
+            r['failed'] == false &&
+            r['lastSyncedChecksum'] != null &&
+            r['lastSyncedChecksum'] != r['checksum'])
+          '${r['entity']}:${r['uid']}',
+    ];
+  }
+
+  Future<Map<String, Object?>?> _verifyPersistedState(String baseUrl, String token) async {
     final db = await DatabaseHelper.instance.database;
     final payload = await _collectLocalVerificationPayload(db);
     try {
-      final res = await _request('POST', '$baseUrl/api/sync/v2/verify', token, {'records': payload});
-      return res['fullyVerified'] == true;
+      return await _request('POST', '$baseUrl/api/sync/v2/verify', token, {'records': payload});
     } on _HttpFailure catch (f) {
       // Allow inventory-only unit fakes (e.g. FakeV2Server without /verify endpoint) to return 404.
-      if (f.status == 404) return false;
+      if (f.status == 404) return null;
       rethrow;
     }
   }
@@ -2126,9 +2256,17 @@ class SyncService with ChangeNotifier {
   }
 
   Future<int> recoverMissing(IntegrityReport report) async {
+    final n = await _requeue(report.missingOnServer);
+    scheduleBackgroundPush(delay: const Duration(milliseconds: 300));
+    return n;
+  }
+
+  /// [onServer]: the server has an earlier version, so its version number is kept
+  /// and a newer edit made elsewhere is still noticed.
+  Future<int> _requeue(List<String> keys, {bool onServer = false}) async {
     final db = await DatabaseHelper.instance.database;
     var n = 0;
-    for (final key in report.missingOnServer) {
+    for (final key in keys) {
       final i = key.indexOf(':');
       final entity = key.substring(0, i);
       final uid = key.substring(i + 1);
@@ -2136,9 +2274,11 @@ class SyncService with ChangeNotifier {
       final rows = await db.query(table, columns: ['id'], where: 'uid = ?', whereArgs: [uid], limit: 1);
       if (rows.isEmpty) continue;
       await db.transaction((txn) async {
-        await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
-        await txn.update(table, {'server_version': 0, 'last_synced_checksum': null}, where: 'uid = ?', whereArgs: [uid]);
-        await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+        if (!onServer) {
+          await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
+          await txn.update(table, {'server_version': 0, 'last_synced_checksum': null}, where: 'uid = ?', whereArgs: [uid]);
+          await txn.execute('UPDATE sync_runtime SET applying_remote = 0 WHERE id = 1');
+        }
         await txn.insert('sync_changes', {
           'entity': entity,
           'uid': uid,
@@ -2150,7 +2290,6 @@ class SyncService with ChangeNotifier {
       });
       n++;
     }
-    scheduleBackgroundPush(delay: const Duration(milliseconds: 300));
     return n;
   }
 

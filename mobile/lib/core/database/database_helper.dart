@@ -104,8 +104,14 @@ class DatabaseHelper {
       }
     }
 
-    return await openDatabase(
-      dbPath,
+    return openFile(dbPath, singleInstance: true);
+  }
+
+  /// Opens (creating or upgrading if needed) a database file of this app.
+  Future<Database> openFile(String path, {bool singleInstance = false}) {
+    return openDatabase(
+      path,
+      singleInstance: singleInstance,
       version: 11,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
@@ -2527,6 +2533,12 @@ class DatabaseHelper {
     return Sqflite.firstIntValue(res) ?? 0;
   }
 
+  /// Every change the server has not stored, including rejected ones.
+  Future<int> getOpenChangeCount() async {
+    final db = await database;
+    return Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM sync_changes')) ?? 0;
+  }
+
   Future<int> getFailedSyncCount() async {
     final db = await database;
     final res = await db.rawQuery(
@@ -2899,9 +2911,12 @@ class DatabaseHelper {
   /// workspace is cleared and re-seeded through the sync queue. Without it (a full
   /// reset) the session and data owner are forgotten too, and nothing is queued, so
   /// no later sign-in can receive a stray `clear_all`.
-  Future<void> clearAllData({bool keepSession = false}) async {
+  ///
+  /// [check] runs first in the same transaction; if it throws, nothing is removed.
+  Future<void> clearAllData({bool keepSession = false, Future<void> Function(DatabaseExecutor txn)? check}) async {
     final db = await database;
     await db.transaction((txn) async {
+      await check?.call(txn);
       // Without keepSession this is an account switch / full reset: the data
       // belongs to the previous account, so the wipe must NOT reach any server.
       // With keepSession ("Clear All Data"), the deletions sync like any other

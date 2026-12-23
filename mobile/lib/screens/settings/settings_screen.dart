@@ -79,8 +79,8 @@ class SettingsScreen extends StatelessWidget {
         builder: (context, _) {
           final s = SyncService.instance.status;
           final pct = s.completionPercent;
-          final isFull = s.phase == SyncPhase.fullySynchronised;
-          final hasProblem = s.sessionExpired || s.failedCount > 0 || s.conflictCount > 0;
+          final isFull = s.statusText == 'Synced';
+          final hasProblem = s.statusText == 'Failed';
           final syncColor = hasProblem
               ? theme.colorScheme.error
               : (isFull ? const Color(0xFF10B981) : const Color(0xFFF59E0B));

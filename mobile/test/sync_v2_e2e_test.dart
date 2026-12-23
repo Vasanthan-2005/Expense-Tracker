@@ -57,9 +57,12 @@ Future<void> signIn(({String token, String userId}) u, String email) async {
 }
 
 Future<void> openDevice(String name) async {
-  await DatabaseHelper.instance.closeDatabase();
-  DatabaseHelper.testDatabasePath = '${tmp.path}${Platform.pathSeparator}$name.db';
-  await DatabaseHelper.instance.database;
+  // Let a background sync finish before its database is closed.
+  await SyncService.instance.whilePaused(() async {
+    await DatabaseHelper.instance.closeDatabase();
+    DatabaseHelper.testDatabasePath = '${tmp.path}${Platform.pathSeparator}$name.db';
+    await DatabaseHelper.instance.database;
+  });
 }
 
 Future<int> count(String sql, [List<Object?>? args]) async =>

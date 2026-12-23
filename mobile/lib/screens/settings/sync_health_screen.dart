@@ -165,8 +165,8 @@ class _SyncHealthScreenState extends State<SyncHealthScreen> {
               builder: (_, __) {
                 final s = SyncService.instance.status;
                 final pct = s.completionPercent;
-                final isFull = s.phase == SyncPhase.fullySynchronised;
-                final iconColor = s.phase == SyncPhase.failed
+                final isFull = s.statusText == 'Synced';
+                final iconColor = s.statusText == 'Failed'
                     ? bad
                     : (isFull ? ok : warn);
                 return Card(
@@ -176,7 +176,7 @@ class _SyncHealthScreenState extends State<SyncHealthScreen> {
                         leading: Icon(
                           isFull
                               ? Icons.verified_rounded
-                              : (s.phase == SyncPhase.failed ? Icons.error_outline_rounded : Icons.cloud_sync_rounded),
+                              : (s.statusText == 'Failed' ? Icons.error_outline_rounded : Icons.cloud_sync_rounded),
                           color: iconColor,
                         ),
                         title: Text('${s.statusText} (${pct.toStringAsFixed(pct == 100.0 || pct == 0.0 ? 0 : 1)}%)'),

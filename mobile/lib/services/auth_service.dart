@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/database/database_helper.dart';
 import '../providers/settings_provider.dart';
+import 'local_account_vault.dart';
 import 'secure_credential_store.dart';
 import 'sync_service.dart';
 
@@ -26,10 +27,6 @@ class AuthResult {
   final String? token;
   final bool queuedOffline;
 
-  /// The device holds data belonging to a different account. The caller should ask
-  /// the user to confirm, then retry with `discardLocalData: true`.
-  final bool requiresLocalDataReset;
-
   const AuthResult({
     required this.success,
     this.message,
@@ -38,14 +35,15 @@ class AuthResult {
     this.name,
     this.token,
     this.queuedOffline = false,
-    this.requiresLocalDataReset = false,
   });
 }
 
 const String _ownerKey = 'auth_owner_user_id';
-const String _otherOwnerMessage =
-    'This device has expense data from a different account. Sign in with that account, '
-    'or erase this device\'s data to continue with this one.';
+const String _localDataMessage =
+    'The data on this phone could not be prepared for this account. Nothing was lost; please try again.';
+
+/// [signedOut] false: nothing was removed, and [unsynced] records are only on this phone.
+typedef SignOutResult = ({bool signedOut, int unsynced, String message});
 
 class AuthService {
   static final AuthService instance = AuthService._internal();
@@ -133,7 +131,6 @@ class AuthService {
     required String email,
     required String password,
     String name = '',
-    bool discardLocalData = false,
   }) async {
     final cleanEmail = email.trim().toLowerCase();
     final cleanName = name.trim();
@@ -147,11 +144,9 @@ class AuthService {
       );
     }
 
-    final blocked = await _guardLocalDataOwner(null, discardLocalData: discardLocalData);
-    if (blocked != null) return blocked;
-
     final db = DatabaseHelper.instance;
-    final hasExistingData = await db.hasExistingLocalUserData();
+    // Another account's data on this phone is not this new account's.
+    final hasExistingData = await _localDataIsFor(null, cleanEmail) && await db.hasExistingLocalUserData();
     final baseUrl = _normalizeBaseUrl(settingsProvider.backendUrl);
 
     try {
@@ -170,6 +165,9 @@ class AuthService {
         final user = decoded['user'] as Map<String, dynamic>;
         final token = decoded['token'] as String?;
         final userId = user['userId'] as String;
+
+        final problem = await _prepareLocalData(userId, cleanEmail);
+        if (problem != null) return problem;
 
         await _persistAuthenticatedSession(
           settingsProvider: settingsProvider,
@@ -266,7 +264,6 @@ class AuthService {
     required SettingsProvider settingsProvider,
     required String email,
     required String password,
-    bool discardLocalData = false,
   }) async {
     final cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail.contains('@') || password.isEmpty) {
@@ -289,8 +286,8 @@ class AuthService {
         final userId = user['userId'] as String;
         final userName = (user['name'] as String?) ?? '';
 
-        final blocked = await _guardLocalDataOwner(userId, discardLocalData: discardLocalData);
-        if (blocked != null) return blocked;
+        final problem = await _prepareLocalData(userId, (user['email'] as String?) ?? cleanEmail);
+        if (problem != null) return problem;
 
         await _persistAuthenticatedSession(
           settingsProvider: settingsProvider,
@@ -383,7 +380,6 @@ class AuthService {
     required String currentEmail,
     String? newEmail,
     required String newPassword,
-    bool discardLocalData = false,
   }) async {
     final cleanCurrentEmail = currentEmail.trim().toLowerCase();
     final cleanNewEmail = newEmail?.trim().toLowerCase() ?? '';
@@ -418,8 +414,8 @@ class AuthService {
         final userId = user['userId'] as String;
         final userName = (user['name'] as String?) ?? '';
 
-        final blocked = await _guardLocalDataOwner(userId, discardLocalData: discardLocalData);
-        if (blocked != null) return blocked;
+        final problem = await _prepareLocalData(userId, updatedEmail);
+        if (problem != null) return problem;
 
         await _persistAuthenticatedSession(
           settingsProvider: settingsProvider,
@@ -531,24 +527,85 @@ class AuthService {
     return r.done;
   }
 
-  /// Returns a blocking result when the local data belongs to another account and the
-  /// user hasn't agreed to discard it. When switching is allowed, the previous
-  /// account's local data and pending sync queue are erased so they can never be
-  /// uploaded into [userId]'s workspace.
-  Future<AuthResult?> _guardLocalDataOwner(String? userId, {required bool discardLocalData}) async {
+  /// Whose data this phone holds; installs from before owners were recorded only
+  /// know who is signed in. Empty: nobody's yet.
+  Future<String> _dataOwner() async {
     final db = DatabaseHelper.instance;
     final owner = (await db.getSettingValue(_ownerKey)) ?? '';
-    if (owner.isEmpty || owner == userId) return null;
+    return owner.isNotEmpty ? owner : (await db.getSettingValue('auth_user_id')) ?? '';
+  }
 
-    if (!discardLocalData && await db.hasExistingLocalUserData()) {
-      return const AuthResult(
-        success: false,
-        requiresLocalDataReset: true,
-        message: _otherOwnerMessage,
+  /// Whether the data on this phone may become [userId]'s: it is theirs already, or
+  /// nobody's (entered before the first sign-in).
+  Future<bool> _localDataIsFor(String? userId, String email) async {
+    final db = DatabaseHelper.instance;
+    final owner = await _dataOwner();
+    if (owner.isEmpty || owner == userId) return true;
+    // Created offline: the account has only just received its real id.
+    final localEmail = ((await db.getSettingValue('auth_email')) ?? '').toLowerCase();
+    return owner.startsWith('pending_') && localEmail == email.trim().toLowerCase();
+  }
+
+  /// Makes the data on this phone the signing-in account's. Another account's data
+  /// is locked away for that account (never erased, shown or uploaded), and what
+  /// was locked earlier for this one comes back.
+  Future<AuthResult?> _prepareLocalData(String userId, String email) async {
+    final db = DatabaseHelper.instance;
+    final vault = LocalAccountVault.instance;
+    try {
+      await SyncService.instance.whilePaused(() async {
+        if (!await _localDataIsFor(userId, email)) {
+          if (await vault.hasData()) {
+            await vault.lock(
+              ownerId: await _dataOwner(),
+              email: (await db.getSettingValue('auth_email')) ?? '',
+            );
+          } else {
+            await db.clearAllData();
+          }
+        }
+        await vault.unlock(ownerId: userId, email: email);
+      });
+      return null;
+    } catch (e) {
+      debugPrint('Preparing local data failed: $e');
+      return const AuthResult(success: false, message: _localDataMessage);
+    }
+  }
+
+  /// Uploads and verifies everything, then removes this account's data from the
+  /// phone (the cloud copy is untouched). If something is not in the cloud, nothing
+  /// is removed, unless [keepLocked]: then it is locked away for this account.
+  Future<SignOutResult> signOut({required SettingsProvider settingsProvider, bool keepLocked = false}) async {
+    final db = DatabaseHelper.instance;
+    if (!keepLocked) {
+      final sent = await SyncService.instance.uploadAndVerify();
+      if (!sent.ok) return (signedOut: false, unsynced: sent.remainingCount, message: sent.message);
+    }
+    try {
+      await SyncService.instance.whilePaused(() async {
+        if (keepLocked && await LocalAccountVault.instance.hasData()) {
+          await LocalAccountVault.instance.lock(
+            ownerId: await _dataOwner(),
+            email: settingsProvider.authEmail ?? '',
+          );
+        } else {
+          await db.clearAllData(check: (txn) async {
+            if ((await txn.query('sync_changes', limit: 1)).isNotEmpty) throw StateError('changed while signing out');
+          });
+          await db.setLocalMetaSetting('cloud_sync_enabled', 'true');
+        }
+      });
+    } catch (e) {
+      debugPrint('Sign-out stopped: $e');
+      return (
+        signedOut: false,
+        unsynced: max(1, await db.getPendingSyncCount()),
+        message: 'Signing out stopped before anything was removed. Try again.',
       );
     }
-    await db.clearAllData();
-    return null;
+    await settingsProvider.loadSettings();
+    return (signedOut: true, unsynced: 0, message: 'Signed out.');
   }
 
   String _normalizeBaseUrl(String raw) {
