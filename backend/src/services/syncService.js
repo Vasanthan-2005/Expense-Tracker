@@ -8,6 +8,7 @@ import { SyncState } from '../models/SyncState.js';
 import { SyncTombstone } from '../models/SyncTombstone.js';
 import { Transfer } from '../models/Transfer.js';
 import { computeRecordChecksum } from '../sync/checksum.js';
+import { removeDeletedRecords } from '../sync/removeDeleted.js';
 import { isUuid, uuidv7 } from '../sync/uids.js';
 import { runInTransaction, sessionOpts } from '../utils/transaction.js';
 
@@ -177,6 +178,7 @@ async function softDeleteLegacy(Model, entity, workspaceId, filter, session) {
     },
     sessionOpts(session, { upsert: true }),
   );
+  await removeDeletedRecords(Model, entity, { _id: existing._id }, session);
   return true;
 }
 
@@ -191,6 +193,10 @@ async function safeUpsertLegacy(Model, entity, workspaceId, filter, doc, session
   if (uid) {
     const tomb = await SyncTombstone.findOne({ workspaceId, entity, uid, restoredAt: null }, null, opts).lean();
     if (tomb) return;
+  }
+  // These phones know a record only by its local id: a deleted one must not come back.
+  if (!existing && filter.localId != null && (await SyncTombstone.exists({ workspaceId, entity, localId: filter.localId }).session(session))) {
+    return;
   }
   const now = new Date();
   const version = existing ? (existing.version || 1) + 1 : 1;

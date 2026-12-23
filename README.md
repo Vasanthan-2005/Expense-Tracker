@@ -85,6 +85,8 @@ keyPassword=...
 
 Release builds only allow **HTTPS** backend URLs. Debug builds also accept `http://` for LAN development.
 
+## Deleting
+A record deleted in the app or on the website leaves its MongoDB collection. `sync_tombstones` tells the other devices, keeps older copies from coming back, and holds a full copy (`snapshot`) for recovery.
+
 ## Known Limitations
-- Sync is one-way (device → server). Changes made in the admin website are not pulled back to the phone. Records the website creates use server-assigned ids, which can collide with ids the phone later assigns locally.
 - `GET /api/admin/users` computes statistics in memory across all users. That is fine for hundreds of users, but should move to MongoDB aggregation pipelines before large-scale use.

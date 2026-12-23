@@ -7,7 +7,8 @@
  *  - Optimistic concurrency (`version` + canonical SHA-256 `checksum`): never silently
  *    overwrites competing financial records by timestamp. Preserves both versions in
  *    `SyncConflict` for explicit safe reconciliation.
- *  - Soft deletes + `SyncTombstone` snapshots prevent stale client resurrection.
+ *  - Deleted records leave their collection; their `SyncTombstone` keeps a full copy and
+ *    prevents stale client resurrection.
  *  - Persistence is verified by reading back committed state before returning `persisted: true`.
  */
 import { env } from '../config/env.js';
@@ -26,6 +27,7 @@ import { nextLocalId, reserveLocalIds } from '../models/SyncCounter.js';
 import { recordAudit } from '../services/auditService.js';
 import { runInTransaction, sessionOpts } from '../utils/transaction.js';
 import { computeRecordChecksum } from './checksum.js';
+import { removeDeletedRecords } from './removeDeleted.js';
 import { isUuid, uuidv7 } from './uids.js';
 
 export const MAX_PUSH = 200;
@@ -879,6 +881,10 @@ async function writeRun(workspaceId, plans, meta, session) {
         persisted: true,
       });
     }
+    if (deletes.length > 0) {
+      const removed = await removeDeletedRecords(Model, entity, { _id: { $in: deletes.map((p) => p.current._id) } }, session);
+      if (removed !== deletes.length) throw new Error(`Removed ${removed} of ${deletes.length} deleted ${entity} records`);
+    }
   }
 
   const ordered = plans.map((p) => results.get(p));
@@ -1071,6 +1077,9 @@ async function decide(workspaceId, m, meta, session) {
         .lean();
       if (!persisted?.isDeleted || persisted.version !== nextVersion) {
         throw new Error(`Persistence verification failed for delete ${m.entity}:${m.uid}`);
+      }
+      if ((await removeDeletedRecords(def.Model, m.entity, { _id: current._id }, session)) !== 1) {
+        throw new Error(`Deleted ${m.entity}:${m.uid} could not be removed`);
       }
 
       return {
@@ -1353,6 +1362,7 @@ export async function resolveConflict(
               sessionOpts(session),
             );
             updatedDoc = await def.Model.findOne({ _id: current._id }, null, sessionOpts(session)).lean();
+            await removeDeletedRecords(def.Model, conflict.entity, { _id: current._id }, session);
           }
         } else {
           const fields = def.toDoc(chosenRaw);
@@ -1832,6 +1842,13 @@ export async function getSyncDashboard(workspaceId) {
     lastReconciliation: recentReconciliation || null,
     serverTime: Date.now(),
   };
+}
+
+/** Records deleted by an earlier version were only flagged; this takes them out as well. */
+export async function removeAllDeletedRecords() {
+  let removed = 0;
+  for (const [entity, { Model }] of Object.entries(ENTITIES)) removed += await removeDeletedRecords(Model, entity, {});
+  return removed;
 }
 
 /**

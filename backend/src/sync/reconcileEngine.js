@@ -1,6 +1,7 @@
 import { ReconciliationLog } from '../models/ReconciliationLog.js';
 import { SyncConflict } from '../models/SyncConflict.js';
 import { SyncState } from '../models/SyncState.js';
+import { SyncTombstone } from '../models/SyncTombstone.js';
 import { recordAudit } from '../services/auditService.js';
 import { computeRecordChecksum } from './checksum.js';
 import { uuidv7 } from './uids.js';
@@ -58,6 +59,15 @@ export async function reconcileWorkspace(
         if (ent === 'category') activeCategoryUids.add(uid);
       }
     }
+  }
+  for (const t of await SyncTombstone.find({ workspaceId }).lean()) {
+    const key = `${t.entity}:${t.uid}`;
+    if (cloudActive.has(key) || cloudDeleted.has(key)) continue;
+    cloudDeleted.set(key, {
+      entity: t.entity,
+      uid: t.uid,
+      doc: { ...(t.snapshot || {}), uid: t.uid, version: t.version, checksum: t.checksum, deletedAt: t.deletedAt, isDeleted: true },
+    });
   }
 
   for (const [key, item] of cloudActive.entries()) {

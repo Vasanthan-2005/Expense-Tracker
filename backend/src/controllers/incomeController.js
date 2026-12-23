@@ -7,6 +7,7 @@ import { SyncTombstone } from '../models/SyncTombstone.js';
 import { recordAudit } from '../services/auditService.js';
 import { normalizeIncomePayload } from '../services/syncService.js';
 import { computeRecordChecksum } from '../sync/checksum.js';
+import { removeDeletedRecords } from '../sync/removeDeleted.js';
 import { uuidv7 } from '../sync/uids.js';
 import { allocateNextLocalId } from '../utils/defaults.js';
 import { runInTransaction, sessionOpts } from '../utils/transaction.js';
@@ -177,6 +178,7 @@ export const deleteIncome = asyncHandler(async (req, res) => {
       },
       sessionOpts(session, { upsert: true }),
     );
+    await removeDeletedRecords(Income, 'income', { _id: existing._id }, session);
 
     await recordAudit({
       workspaceId,
