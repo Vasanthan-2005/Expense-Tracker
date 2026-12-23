@@ -51,6 +51,129 @@ void main() {
     await tmp.delete(recursive: true).catchError((_) => tmp);
   });
 
+  group('sync status tells the truth', () {
+    late List<String> calls;
+    late List<bool> syncingDuring;
+    Future<void> Function(String path)? onCall;
+    var pushStatus = 200;
+
+    Future<void> addExpense(String note) => DatabaseHelper.instance.insertExpense(
+          Expense(
+            amountMinorUnits: 1500,
+            categoryId: 2,
+            accountId: 2,
+            note: note,
+            date: DateTime(2026, 12, 20),
+            timeString: '10:00',
+            createdAt: DateTime(2026, 12, 20, 10),
+            updatedAt: DateTime(2026, 12, 20, 10),
+          ),
+        );
+
+    setUp(() async {
+      calls = [];
+      syncingDuring = [];
+      onCall = null;
+      pushStatus = 200;
+      await SettingsProvider().setUserSession(userId: 'usr_t', email: 't@test.com', name: 'T', token: 'tok');
+      SyncService.instance.stop(); // these tests start each sync themselves
+      SyncService.instance.customHttp = (m, u, h, body) async {
+        final path = u.path.split('/').last;
+        calls.add(path);
+        syncingDuring.add(SyncService.instance.status.isSyncing);
+        await onCall?.call(path);
+        if (path == 'push') {
+          if (pushStatus != 200) return (statusCode: pushStatus, body: '{}');
+          final muts = (jsonDecode(body!)['mutations'] as List).cast<Map>();
+          return (
+            statusCode: 200,
+            body: jsonEncode({
+              'ok': true,
+              'results': [
+                for (final x in muts)
+                  {'mutationId': x['mutationId'], 'status': 'applied', 'version': 1, 'checksum': x['checksum'], 'persisted': true},
+              ],
+            }),
+          );
+        }
+        if (path == 'pull') return (statusCode: 200, body: jsonEncode({'ok': true, 'changes': [], 'hasMore': false}));
+        return (statusCode: 200, body: jsonEncode({'ok': true, 'fullyVerified': true}));
+      };
+    });
+
+    test('"Synchronising" ends when the data is stored, not after the full comparison', () async {
+      await addExpense('a');
+      expect(await SyncService.instance.flushPending(), isTrue);
+      expect(calls.last, 'verify');
+      expect(syncingDuring[calls.indexOf('push')], isTrue);
+      expect(syncingDuring.last, isFalse);
+      expect(SyncService.instance.status.pendingCount, 0);
+      expect(SyncService.instance.status.phase, SyncPhase.fullySynchronised);
+    });
+
+    test('a record of the user that is not on the server still counts as unverified', () async {
+      await addExpense('a');
+      await SyncService.instance.flushPending();
+      final db = await DatabaseHelper.instance.database;
+      await db.rawUpdate('UPDATE expenses SET server_version = 0');
+      await db.delete('sync_changes');
+      await SyncService.instance.refreshStatus();
+      final s = SyncService.instance.status;
+      expect(s.totalLocalRecords - s.verifiedCount, 1);
+      expect(s.phase, SyncPhase.verificationRequired);
+    });
+
+    test('the periodic check with nothing to upload is silent and skips the full comparison', () async {
+      await addExpense('a');
+      await SyncService.instance.flushPending();
+      calls.clear();
+      syncingDuring.clear();
+      final announced = <bool>[];
+      void listen() => announced.add(SyncService.instance.status.isSyncing);
+      SyncService.instance.addListener(listen);
+      addTearDown(() => SyncService.instance.removeListener(listen));
+      expect(await SyncService.instance.flushPending(), isTrue);
+      expect(calls, ['pull']);
+      expect([...announced, ...syncingDuring], everyElement(isFalse));
+    });
+
+    test('a failed comparison does not turn a completed upload into a failure', () async {
+      await addExpense('a');
+      onCall = (path) async {
+        if (path == 'verify') throw const SocketException('gone');
+      };
+      expect(await SyncService.instance.flushPending(), isTrue);
+      expect(SyncService.instance.status.pendingCount, 0);
+      expect(SyncService.instance.status.waitingForNetwork, isFalse);
+    });
+
+    test('an edit made during a sync is uploaded right after it', () async {
+      await addExpense('a');
+      var edited = false;
+      onCall = (path) async {
+        if (path != 'pull' || edited) return;
+        edited = true;
+        await addExpense('b');
+        SyncService.instance.scheduleBackgroundPush(delay: Duration.zero);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      };
+      await SyncService.instance.flushPending();
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(await DatabaseHelper.instance.getPendingSyncCount(), 0);
+    });
+
+    test('a waking server is retried within about a minute, however often it failed', () async {
+      await addExpense('a');
+      pushStatus = 503;
+      for (var i = 0; i < 10; i++) {
+        await SyncService.instance.flushPending(ignoreBackoff: true);
+      }
+      final db = await DatabaseHelper.instance.database;
+      final next = (await db.rawQuery('SELECT MAX(next_attempt_at) AS n FROM sync_changes')).first['n'] as int;
+      expect(next - DateTime.now().millisecondsSinceEpoch, lessThanOrEqualTo(80 * 1000));
+    });
+  });
+
   test('missing authToken sets sessionExpired instead of claiming Offline', () async {
     final sp = SettingsProvider();
     await sp.setUserSession(

@@ -22,6 +22,11 @@ export const SyncCounter = mongoose.model('SyncCounter', syncCounterSchema);
 export const SERVER_LOCAL_ID_BASE = 1_000_000;
 
 export async function nextLocalId(Model, entity, workspaceId, session = null) {
+  return reserveLocalIds(Model, entity, workspaceId, 1, session);
+}
+
+/** Reserves `count` consecutive localIds and returns the first. */
+export async function reserveLocalIds(Model, entity, workspaceId, count, session = null) {
   const existing = await SyncCounter.findOne({ workspaceId, entity }, null, sessionOpts(session)).lean();
   if (!existing) {
     const top = await Model.findOne({ workspaceId }, null, sessionOpts(session))
@@ -39,8 +44,8 @@ export async function nextLocalId(Model, entity, workspaceId, session = null) {
   }
   const doc = await SyncCounter.findOneAndUpdate(
     { workspaceId, entity },
-    { $inc: { seq: 1 } },
+    { $inc: { seq: count } },
     sessionOpts(session, { returnDocument: 'after', upsert: true }),
   ).lean();
-  return doc.seq;
+  return doc.seq - count + 1;
 }

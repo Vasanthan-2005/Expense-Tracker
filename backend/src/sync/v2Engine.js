@@ -22,7 +22,7 @@ import { SyncState } from '../models/SyncState.js';
 import { SyncTombstone } from '../models/SyncTombstone.js';
 import { Transfer } from '../models/Transfer.js';
 import { User } from '../models/User.js';
-import { nextLocalId } from '../models/SyncCounter.js';
+import { nextLocalId, reserveLocalIds } from '../models/SyncCounter.js';
 import { recordAudit } from '../services/auditService.js';
 import { runInTransaction, sessionOpts } from '../utils/transaction.js';
 import { computeRecordChecksum } from './checksum.js';
@@ -286,20 +286,28 @@ export function msOf(dateLike) {
 
 export async function buildRefMaps(workspaceId, session = null) {
   const maps = { account: new Map(), category: new Map(), accountByUid: new Map(), categoryByUid: new Map() };
-  for (const ent of ['account', 'category']) {
-    const docs = await ENTITIES[ent].Model.find({ workspaceId }, null, sessionOpts(session))
+  const load = async (ent) => {
+    const docsQuery = ENTITIES[ent].Model.find({ workspaceId }, null, sessionOpts(session))
       .select({ localId: 1, uid: 1, isDeleted: 1 })
       .lean();
+    const tombsQuery = SyncTombstone.find({ workspaceId, entity: ent }, null, sessionOpts(session))
+      .select({ localId: 1, uid: 1 })
+      .lean();
+    // A transaction session allows only one operation at a time.
+    const [docs, tombs] = session ? [await docsQuery.exec(), await tombsQuery.exec()] : await Promise.all([docsQuery.exec(), tombsQuery.exec()]);
     for (const d of docs) {
       maps[ent].set(d.localId, d.uid);
       if (d.uid) maps[`${ent}ByUid`].set(d.uid, d);
     }
-    const tombs = await SyncTombstone.find({ workspaceId, entity: ent }, null, sessionOpts(session))
-      .select({ localId: 1, uid: 1 })
-      .lean();
     for (const t of tombs) {
       if (t.localId != null && !maps[ent].has(t.localId)) maps[ent].set(t.localId, t.uid);
     }
+  };
+  if (session) {
+    await load('account');
+    await load('category');
+  } else {
+    await Promise.all([load('account'), load('category')]);
   }
   return maps;
 }
@@ -397,10 +405,24 @@ export async function pushMutations(
   { batchKey = null, actorRole = 'user', actorId = workspaceId, req = null } = {},
 ) {
   return withWorkspaceLock(workspaceId, async () => {
+    const meta = { batchKey, actorRole, actorId, req };
     const results = [];
-    for (const m of mutations) {
-      const r = await applyMutation(workspaceId, m, { batchKey, actorRole, actorId, req });
-      results.push(r);
+    const answered = await priorResults(workspaceId, mutations);
+    for (let at = 0; at < mutations.length; ) {
+      const prior = answered.get(mutations[at]?.mutationId);
+      if (prior) {
+        results.push({ ...prior, replayed: true });
+        at += 1;
+        continue;
+      }
+      const batched = await applyRunInOneTransaction(workspaceId, mutations.slice(at), meta);
+      if (batched.length > 0) {
+        results.push(...batched);
+        at += batched.length;
+      } else {
+        results.push(await applyMutation(workspaceId, mutations[at], meta));
+        at += 1;
+      }
     }
 
     const appliedCount = results.filter((r) => r.status === 'applied' && !r.replayed).length;
@@ -547,6 +569,332 @@ async function recordConflict({
     checksum: serverWire.checksum || '',
     server: serverWire,
   };
+}
+
+/** Canonical checksum of the record an upsert would store, and whether the payload matches its own. */
+function checkUpsert(m, data, fields, refs, current, baseVersion) {
+  const firstClaim = Boolean(baseVersion === 0 && current && !current.lastMutationId && !current.isDeleted);
+  const createdAtMs = firstClaim
+    ? (fields.createdAtMs || current.createdAtMs)
+    : (current?.createdAtMs || fields.createdAtMs);
+  const asSent = {
+    ...fields,
+    ...refs,
+    uid: m.uid,
+    key: m.uid,
+    isDeleted: false,
+    category_uid: data.category_uid ?? null,
+    account_uid: data.account_uid ?? null,
+    from_account_uid: data.from_account_uid ?? null,
+    to_account_uid: data.to_account_uid ?? null,
+  };
+  const checksum = computeRecordChecksum(m.entity, { ...asSent, ...(createdAtMs ? { createdAtMs } : {}) });
+  // A mismatch is allowed only when the server kept createdAtMs from the first insert.
+  const intact =
+    typeof m.checksum !== 'string' ||
+    m.checksum.length === 0 ||
+    m.checksum === checksum ||
+    m.checksum === computeRecordChecksum(m.entity, asSent);
+  return {
+    firstClaim,
+    checksum,
+    error: intact ? null : 'Checksum mismatch: payload failed SHA-256 content integrity check',
+  };
+}
+
+/* ------------------------------------------------------------ batched push */
+
+const byKey = (entity, uid) => `${entity}:${uid}`;
+
+/**
+ * Stored outcomes of mutations that were already applied: a phone that never got the
+ * reply sends the whole batch again. Majority reads, so an outcome that a failover
+ * could still undo is never confirmed.
+ */
+async function priorResults(workspaceId, mutations) {
+  const ids = mutations.map((m) => m?.mutationId).filter(isUuid);
+  if (ids.length === 0) return new Map();
+  const docs = await SyncMutation.find({ workspaceId, mutationId: { $in: ids } }, null, { readConcern: { level: 'majority' } })
+    .select({ mutationId: 1, result: 1 })
+    .lean();
+  return new Map(docs.map((d) => [d.mutationId, d.result]));
+}
+
+/** Loads, in parallel, the current state of every record a run of mutations touches. */
+async function loadRunState(workspaceId, mutations) {
+  const uids = {};
+  const refUids = { account: new Set(), category: new Set() };
+  const legacyIds = {};
+  for (const m of mutations) {
+    const def = ENTITIES[m?.entity];
+    if (!def || typeof m.uid !== 'string') continue;
+    (uids[m.entity] ??= new Set()).add(m.uid);
+    if (!def.keyed && Number.isInteger(m.data?.legacy_local_id)) (legacyIds[m.entity] ??= new Set()).add(m.data.legacy_local_id);
+    for (const [field, [refEntity]] of Object.entries(def.refs || {})) {
+      if (typeof m.data?.[field] === 'string') refUids[refEntity].add(m.data[field]);
+    }
+  }
+  const state = { prior: new Set(), current: new Map(), tombs: new Set(), refs: new Map() };
+  const mutationIds = mutations.map((m) => m?.mutationId).filter((id) => typeof id === 'string');
+  await Promise.all([
+    SyncMutation.find({ workspaceId, mutationId: { $in: mutationIds } }).select({ mutationId: 1 }).lean()
+      .then((docs) => docs.forEach((d) => state.prior.add(d.mutationId))),
+    SyncTombstone.find({ workspaceId, uid: { $in: Object.values(uids).flatMap((set) => [...set]) } }).select({ entity: 1, uid: 1 }).lean()
+      .then((docs) => docs.forEach((d) => state.tombs.add(byKey(d.entity, d.uid)))),
+    ...Object.entries(uids).map(async ([entity, set]) => {
+      const { Model, keyed } = ENTITIES[entity];
+      const docs = await Model.find({ workspaceId, [keyed ? 'key' : 'uid']: { $in: [...set] } }).lean();
+      for (const d of docs) state.current.set(byKey(entity, recordId(entity, d)), d);
+    }),
+    ...Object.entries(legacyIds).map(async ([entity, set]) => {
+      const docs = await ENTITIES[entity].Model.find({ workspaceId, localId: { $in: [...set] }, lastMutationId: { $exists: false } }).lean();
+      for (const d of docs) state.current.set(byKey(entity, `legacy:${d.localId}`), d);
+    }),
+    ...Object.entries(refUids).filter(([, set]) => set.size > 0).map(async ([entity, set]) => {
+      const docs = await ENTITIES[entity].Model.find({ workspaceId, uid: { $in: [...set] } }).select({ uid: 1, localId: 1 }).lean();
+      for (const d of docs) state.refs.set(byKey(entity, d.uid), { localId: d.localId });
+    }),
+  ]);
+  return state;
+}
+
+/**
+ * Plans a mutation whose outcome is unambiguous: a new record, an edit or delete of
+ * exactly the version the device last saw. Returns null for everything else
+ * (replays, conflicts, tombstones, invalid data…), which `decide` handles alone.
+ */
+function planSimpleMutation(m, state) {
+  const def = ENTITIES[m?.entity];
+  if (!def || !isUuid(m.mutationId) || m.mutationId === m.uid || state.prior.has(m.mutationId)) return null;
+  if (def.keyed ? !SYNCED_SETTING_KEYS.has(m.uid) : !isUuid(m.uid)) return null;
+  const key = byKey(m.entity, m.uid);
+  if (state.tombs.has(key)) return null;
+  const data = m.data && typeof m.data === 'object' ? m.data : {};
+  const baseVersion = Number.isInteger(m.baseVersion) && m.baseVersion >= 0 ? m.baseVersion : 0;
+  const current =
+    state.current.get(key) ??
+    (!def.keyed && Number.isInteger(data.legacy_local_id) ? state.current.get(byKey(m.entity, `legacy:${data.legacy_local_id}`)) : undefined) ??
+    null;
+  if (current && (current.isDeleted || current.lastMutationId === m.mutationId)) return null;
+  const isParent = m.entity === 'account' || m.entity === 'category';
+  const version = current?.version || 0;
+
+  if (m.op === 'delete') {
+    // Accounts and categories first need a check for transactions that still use them.
+    if (def.keyed || isParent || !current) return null;
+    const firstClaim = baseVersion === 0 && !current.lastMutationId;
+    if (!firstClaim && baseVersion !== version) return null;
+    for (const [, docField, uidField] of Object.values(def.refs)) {
+      if (!current[uidField] && current[docField] != null) return null; // needs the reference maps
+    }
+    const checksum = computeRecordChecksum(m.entity, { ...current, uid: recordId(m.entity, current), isDeleted: true });
+    return { m, key, current, op: 'delete', version: version + 1, checksum, resolution: firstClaim ? 'adopted' : undefined };
+  }
+  if (m.op !== 'upsert') return null;
+  if (m.entity === 'transfer' && data.from_account_uid && data.from_account_uid === data.to_account_uid) return null;
+
+  const refs = {};
+  for (const [field, [refEntity, docField, uidField, nullable]] of Object.entries(def.refs || {})) {
+    const uid = data[field];
+    if (uid === null || uid === undefined) {
+      if (!nullable) return null;
+      refs[docField] = null;
+      refs[uidField] = null;
+      continue;
+    }
+    // The object is shared with a parent created earlier in this run, whose localId is assigned later.
+    const ref = state.refs.get(byKey(refEntity, uid));
+    if (!ref) return null;
+    refs[uidField] = uid;
+    refs[docField] = ref;
+  }
+  let fields;
+  try {
+    fields = def.toDoc(data);
+  } catch (err) {
+    if (err instanceof Invalid) return null;
+    throw err;
+  }
+  const { firstClaim, checksum, error } = checkUpsert(m, data, fields, refs, current, baseVersion);
+  if (error) return null;
+  if (firstClaim && isParent) return null; // adopting a parent also relinks its transactions
+  if (current && !firstClaim && baseVersion !== version) return null;
+  return { m, key, current, op: current ? 'update' : 'insert', fields, refs, version: version + 1, checksum, firstClaim, resolution: firstClaim ? 'adopted' : undefined };
+}
+
+class RunChanged extends Error {}
+
+/**
+ * Applies the longest leading run of simple mutations in ONE transaction with bulk
+ * writes: the same guarantees as one transaction per mutation (idempotency record,
+ * optimistic version check, read-back before acknowledging) without a dozen database
+ * round trips for each record. Returns [] when nothing can be batched or anything
+ * moved underneath, so the caller falls back to the one-by-one path.
+ */
+async function applyRunInOneTransaction(workspaceId, mutations, meta) {
+  if (mutations.length < 2) return [];
+  const state = await loadRunState(workspaceId, mutations);
+  const plans = [];
+  const touched = new Set();
+  const mutationIds = new Set();
+  for (const m of mutations) {
+    const plan = planSimpleMutation(m, state);
+    const id = plan && String(plan.current?._id ?? plan.key);
+    if (!plan || touched.has(id) || touched.has(plan.key) || mutationIds.has(m.mutationId)) break;
+    touched.add(id).add(plan.key);
+    mutationIds.add(m.mutationId);
+    if (m.entity === 'account' || m.entity === 'category') {
+      plan.ref = state.refs.get(plan.key) ?? { localId: plan.current?.localId ?? null };
+      state.refs.set(plan.key, plan.ref);
+    }
+    plans.push(plan);
+  }
+  if (plans.length < 2) return [];
+
+  try {
+    return await runInTransaction((session) => writeRun(workspaceId, plans, meta, session));
+  } catch (err) {
+    if (err instanceof RunChanged || err?.code === 11000) return [];
+    throw err;
+  }
+}
+
+async function writeRun(workspaceId, plans, meta, session) {
+  const now = new Date();
+  const retentionUntil = new Date(now.getTime() + env.tombstoneRetentionDays * 86400_000);
+  const results = new Map();
+
+  // Parents first, so the localIds they receive are known to the records using them.
+  for (const entity of ENTITY_NAMES) {
+    const own = plans.filter((p) => p.m.entity === entity);
+    if (own.length === 0) continue;
+    const { Model, keyed } = ENTITIES[entity];
+    const inserts = own.filter((p) => p.op === 'insert');
+    if (inserts.length > 0 && !keyed) {
+      let localId = await reserveLocalIds(Model, entity, workspaceId, inserts.length, session);
+      for (const p of inserts) {
+        p.localId = localId++;
+        if (p.ref) p.ref.localId = p.localId;
+      }
+    }
+    const resolveIds = (refs) => Object.fromEntries(Object.entries(refs).map(([k, v]) => [k, v && typeof v === 'object' ? v.localId : v]));
+
+    const res = await Model.bulkWrite(
+      own.map((p) => {
+        const { m, current } = p;
+        if (p.op === 'insert') {
+          return {
+            insertOne: {
+              document: {
+                ...p.fields,
+                ...resolveIds(p.refs),
+                workspaceId,
+                ...(keyed ? { key: m.uid } : { uid: m.uid, localId: p.localId }),
+                version: p.version - 1, // the sync plugin increments it
+                checksum: p.checksum,
+                lastMutationId: m.mutationId,
+                isDeleted: false,
+              },
+            },
+          };
+        }
+        const set =
+          p.op === 'delete'
+            ? {
+                isDeleted: true,
+                deletedAt: now,
+                deletedBy: meta.actorId || 'user',
+                deletionReason: 'client_delete',
+                retentionUntil,
+              }
+            : {
+                ...p.fields,
+                ...resolveIds(p.refs),
+                isDeleted: false,
+                deletedAt: null,
+                deletedBy: null,
+                deletionReason: null,
+                retentionUntil: null,
+                ...(!keyed && (!current.uid || p.firstClaim) ? { uid: m.uid } : {}),
+                ...(current.createdAtMs && !p.firstClaim ? { createdAtMs: current.createdAtMs } : {}),
+              };
+        return {
+          updateOne: {
+            filter: { _id: current._id, ...versionFilter(current) },
+            update: { $set: { ...set, version: p.version, checksum: p.checksum, lastMutationId: m.mutationId } },
+          },
+        };
+      }),
+      sessionOpts(session, { ordered: true }),
+    );
+    if (res.insertedCount !== inserts.length || res.matchedCount !== own.length - inserts.length) {
+      throw new RunChanged('a record changed while the batch was being applied');
+    }
+
+    const deletes = own.filter((p) => p.op === 'delete');
+    if (deletes.length > 0) {
+      await SyncTombstone.bulkWrite(
+        deletes.map((p) => ({
+          updateOne: {
+            filter: { workspaceId, entity, uid: p.m.uid },
+            update: {
+              $set: {
+                localId: p.current.localId ?? null,
+                version: p.version,
+                checksum: p.checksum,
+                deletedAt: now,
+                deletedBy: meta.actorId || 'user',
+                deletionReason: 'client_delete',
+                retentionUntil,
+                syncUpdatedAt: now,
+                snapshot: p.current,
+              },
+            },
+            upsert: true,
+          },
+        })),
+        sessionOpts(session),
+      );
+    }
+
+    // Read back what is stored before acknowledging anything.
+    const saved = await Model.find({ workspaceId, lastMutationId: { $in: own.map((p) => p.m.mutationId) } }, null, sessionOpts(session))
+      .select({ uid: 1, key: 1, version: 1, checksum: 1, createdAtMs: 1, isDeleted: 1, lastMutationId: 1 })
+      .lean();
+    const savedBy = new Map(saved.map((d) => [d.lastMutationId, d]));
+    for (const p of own) {
+      const d = savedBy.get(p.m.mutationId);
+      const deleted = p.op === 'delete';
+      if (!d || d.version !== p.version || d.checksum !== p.checksum || Boolean(d.isDeleted) !== deleted) {
+        throw new Error(`Persistence verification failed for ${p.op} ${p.key}`);
+      }
+      results.set(p, {
+        ...base(p.m),
+        status: 'applied',
+        resolution: p.resolution,
+        version: d.version,
+        checksum: d.checksum,
+        ...(deleted ? {} : { createdAtMs: d.createdAtMs ?? null }),
+        deleted,
+        persisted: true,
+      });
+    }
+  }
+
+  const ordered = plans.map((p) => results.get(p));
+  await SyncMutation.insertMany(
+    plans.map((p, i) => ({
+      workspaceId,
+      mutationId: p.m.mutationId,
+      batchKey: meta.batchKey || null,
+      entity: p.m.entity,
+      uid: p.m.uid,
+      op: p.m.op,
+      result: ordered[i],
+    })),
+    sessionOpts(session),
+  );
+  return ordered;
 }
 
 async function decide(workspaceId, m, meta, session) {
@@ -748,45 +1096,8 @@ async function decide(workspaceId, m, meta, session) {
       throw err;
     }
 
-    const baseFirstClaim = baseVersion === 0 && current && !current.lastMutationId && !current.isDeleted;
-    const effectiveCreatedAt = baseFirstClaim
-      ? (fields.createdAtMs || current.createdAtMs)
-      : (current?.createdAtMs || fields.createdAtMs);
-    const candidateForChecksum = {
-      ...fields,
-      ...refs,
-      ...(effectiveCreatedAt ? { createdAtMs: effectiveCreatedAt } : {}),
-      uid: m.uid,
-      key: m.uid,
-      isDeleted: false,
-      category_uid: data.category_uid ?? null,
-      account_uid: data.account_uid ?? null,
-      from_account_uid: data.from_account_uid ?? null,
-      to_account_uid: data.to_account_uid ?? null,
-    };
-    const nextChecksum = computeRecordChecksum(m.entity, candidateForChecksum);
-
-    if (typeof m.checksum === 'string' && m.checksum.length > 0 && m.checksum !== nextChecksum) {
-      // Allow mismatch only if createdAtMs was preserved from initial insert on server
-      const clientExactChecksum = computeRecordChecksum(m.entity, {
-        ...fields,
-        ...refs,
-        uid: m.uid,
-        key: m.uid,
-        isDeleted: false,
-        category_uid: data.category_uid ?? null,
-        account_uid: data.account_uid ?? null,
-        from_account_uid: data.from_account_uid ?? null,
-        to_account_uid: data.to_account_uid ?? null,
-      });
-      if (m.checksum !== clientExactChecksum) {
-        return {
-          ...base(m),
-          status: 'rejected',
-          error: 'Checksum mismatch: payload failed SHA-256 content integrity check',
-        };
-      }
-    }
+    const { firstClaim: baseFirstClaim, checksum: nextChecksum, error: integrityError } = checkUpsert(m, data, fields, refs, current, baseVersion);
+    if (integrityError) return { ...base(m), status: 'rejected', error: integrityError };
 
     let resolution;
     const firstClaim = baseFirstClaim;
@@ -1176,6 +1487,23 @@ export async function resolveConflict(
 
 /** Assigns permanent UUID v7s and canonical checksums to any legacy rows lacking them. Idempotent. */
 export async function ensureUids(workspaceId, session = null) {
+  // Runs on every pull, almost always with nothing to do: ask once, in parallel.
+  if (!session) {
+    const incomplete = await Promise.all(
+      ENTITY_NAMES.map((ent) =>
+        ENTITIES[ent].Model.exists({
+          workspaceId,
+          $or: [
+            { syncUpdatedAt: { $exists: false } },
+            { checksum: { $exists: false } },
+            { checksum: '' },
+            ...(ENTITIES[ent].keyed ? [] : [{ uid: { $exists: false } }]),
+          ],
+        }),
+      ),
+    );
+    if (!incomplete.some(Boolean)) return;
+  }
   for (const ent of ENTITY_NAMES) {
     await ENTITIES[ent].Model.updateMany(
       { workspaceId, syncUpdatedAt: { $exists: false } },
@@ -1253,13 +1581,15 @@ export async function pullChanges(workspaceId, { cursor, resume = false, limit =
     { ent: '__tombstone', Model: SyncTombstone },
   ];
   const rows = [];
-  for (const { ent, Model } of sources) {
-    const docs = await Model.find(filterFor()).sort({ syncUpdatedAt: 1, _id: 1 }).limit(lim + 1).lean();
-    for (const d of docs) rows.push({ ent, d, t: msOf(d.syncUpdatedAt), id: String(d._id) });
+  const [refMaps, ...found] = await Promise.all([
+    buildRefMaps(workspaceId),
+    ...sources.map(({ Model }) => Model.find(filterFor()).sort({ syncUpdatedAt: 1, _id: 1 }).limit(lim + 1).lean()),
+  ]);
+  for (const [i, { ent }] of sources.entries()) {
+    for (const d of found[i]) rows.push({ ent, d, t: msOf(d.syncUpdatedAt), id: String(d._id) });
   }
   rows.sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const page = rows.slice(0, lim);
-  const refMaps = await buildRefMaps(workspaceId);
   const seenKeys = new Set();
   const changes = [];
   for (const { ent, d } of page) {
@@ -1296,14 +1626,17 @@ export async function pullChanges(workspaceId, { cursor, resume = false, limit =
 
 export async function inventory(workspaceId) {
   await ensureUids(workspaceId);
-  const refMaps = await buildRefMaps(workspaceId);
+  const [refMaps, tombstones, ...docsByEntity] = await Promise.all([
+    buildRefMaps(workspaceId),
+    SyncTombstone.find({ workspaceId }).select({ snapshot: 0 }).lean(),
+    ...ENTITY_NAMES.map((ent) => ENTITIES[ent].Model.find({ workspaceId }).lean()),
+  ]);
   const items = [];
   const seen = new Set();
 
-  for (const ent of ENTITY_NAMES) {
+  for (const [i, ent] of ENTITY_NAMES.entries()) {
     const def = ENTITIES[ent];
-    const docs = await def.Model.find({ workspaceId }).lean();
-    for (const d of docs) {
+    for (const d of docsByEntity[i]) {
       const uid = recordId(ent, d);
       const key = `${ent}:${uid}`;
       seen.add(key);
@@ -1324,7 +1657,7 @@ export async function inventory(workspaceId) {
     }
   }
 
-  for (const t of await SyncTombstone.find({ workspaceId }).lean()) {
+  for (const t of tombstones) {
     const key = `${t.entity}:${t.uid}`;
     if (seen.has(key)) continue;
     items.push({

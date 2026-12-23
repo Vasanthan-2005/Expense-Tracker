@@ -315,7 +315,7 @@ class SyncService with ChangeNotifier {
   static final SyncService instance = SyncService._internal();
   SyncService._internal();
 
-  static const Duration _defaultDebounce = Duration(seconds: 2);
+  static const Duration _defaultDebounce = Duration(milliseconds: 800);
   static const Duration _periodicInterval = Duration(seconds: 60);
   static const int _pushBatch = 100;
   static const int _maxNonNetworkAttempts = 8;
@@ -332,6 +332,11 @@ class SyncService with ChangeNotifier {
   final Random _jitter = Random();
   Timer? _debounceTimer;
   Timer? _periodicTimer;
+  Timer? _retryTimer;
+  HttpClient? _client;
+  bool _changedInCycle = false;
+  int? _lastVerifyAttemptMs;
+  bool _lastVerifyOk = false;
   bool _isStarted = false;
   bool _isSyncing = false;
   String? _rejectedAuthToken;
@@ -366,6 +371,7 @@ class SyncService with ChangeNotifier {
     _isStarted = true;
     DatabaseHelper.instance.onSyncQueueChanged = () => scheduleBackgroundPush();
     unawaited(refreshStatus());
+    unawaited(_retryConnectionFailuresNow());
     _periodicTimer?.cancel();
     _periodicTimer = Timer.periodic(_periodicInterval, (_) => unawaited(flushPending()));
     scheduleBackgroundPush(delay: const Duration(milliseconds: 1500));
@@ -374,6 +380,9 @@ class SyncService with ChangeNotifier {
   void stop() {
     _debounceTimer?.cancel();
     _periodicTimer?.cancel();
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _dropClient();
     _debounceTimer = null;
     _periodicTimer = null;
     _isStarted = false;
@@ -387,6 +396,9 @@ class SyncService with ChangeNotifier {
     clock = () => DateTime.now().millisecondsSinceEpoch;
     _isSyncing = false;
     _inflight = null;
+    _changedInCycle = false;
+    _lastVerifyAttemptMs = null;
+    _lastVerifyOk = false;
     _rejectedAuthToken = null;
     _missingToken = false;
     _cloudSyncDisabled = false;
@@ -505,7 +517,35 @@ class SyncService with ChangeNotifier {
     if (_isBlockedInTestEnv) return;
     unawaited(refreshStatus());
     _debounceTimer?.cancel();
-    _debounceTimer = Timer(delay, () => unawaited(flushPending()));
+    _debounceTimer = Timer(delay, () async {
+      // An edit made while a sync is running gets its own run right after it,
+      // instead of waiting for the next periodic one.
+      try {
+        await _inflight;
+      } catch (_) {}
+      unawaited(flushPending());
+    });
+  }
+
+  /// Changes that only ever failed to reach the server are due again as soon as the
+  /// app opens (rows with a server-side error keep their own schedule).
+  Future<void> _retryConnectionFailuresNow() async {
+    try {
+      final db = await DatabaseHelper.instance.database;
+      await db.rawUpdate("UPDATE sync_changes SET next_attempt_at = 0 WHERE status = 'pending' AND last_error IS NULL");
+    } catch (_) {}
+  }
+
+  /// After a failed run, tries again as soon as the first change is due.
+  Future<void> _scheduleRetry() async {
+    _retryTimer?.cancel();
+    if (!_isStarted || sessionExpired || _cloudSyncDisabled || _status.pendingCount == 0) return;
+    final db = await DatabaseHelper.instance.database;
+    final due = Sqflite.firstIntValue(
+      await db.rawQuery("SELECT MIN(next_attempt_at) FROM sync_changes WHERE status IN ('pending', 'retry')"),
+    );
+    if (due == null || !_isStarted) return;
+    _retryTimer = Timer(Duration(milliseconds: (due - clock()).clamp(3000, 60000)), () => unawaited(flushPending()));
   }
 
   Future<bool>? _inflight;
@@ -687,9 +727,14 @@ class SyncService with ChangeNotifier {
   }
 
   Future<bool> _flush(bool ignoreBackoff) async {
-    _isSyncing = true;
-    _status = _status.copyWith(isSyncing: true, phase: SyncPhase.synchronising);
-    notifyListeners();
+    // The periodic check for changes from other devices has nothing to upload:
+    // it runs quietly instead of announcing "Synchronising" every minute.
+    if (ignoreBackoff || await DatabaseHelper.instance.getPendingSyncCount() > 0) {
+      _isSyncing = true;
+      _status = _status.copyWith(isSyncing: true, phase: SyncPhase.synchronising);
+      notifyListeners();
+    }
+    _changedInCycle = false;
     var ok = false;
     try {
       ok = await _runCycle(ignoreBackoff: ignoreBackoff);
@@ -699,8 +744,17 @@ class SyncService with ChangeNotifier {
       _isSyncing = false;
       _status = _status.copyWith(isSyncing: false);
       await refreshStatus();
+      if (!ok) await _scheduleRetry();
     }
     return ok;
+  }
+
+  /// Verification compares the full inventory, so it runs when something changed
+  /// or on request, and otherwise only as an occasional safety check.
+  bool _verificationDue(bool requested) {
+    final last = _lastVerifyAttemptMs;
+    if (requested || _changedInCycle || last == null) return true;
+    return clock() - last > (_lastVerifyOk ? const Duration(hours: 6) : const Duration(minutes: 10)).inMilliseconds;
   }
 
   String _cleanBaseUrl(String raw) =>
@@ -807,19 +861,30 @@ class SyncService with ChangeNotifier {
         final pulled = await _pullAll(baseUrl, token);
 
         if (pushed && pulled) {
-          final verified = await _verifyPersistedState(baseUrl, token);
+          // Every change is stored and acknowledged at this point: say so now.
+          // The full comparison below continues without holding "Synchronising".
           await helper.setLocalMetaSetting(
             'sync_last_success_at',
             DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String(),
           );
-          if (verified) {
-            await helper.setLocalMetaSetting(
-              'sync_last_verified_at',
-              DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String(),
-            );
-          }
           _serverWakingUp = false;
-          _status = _status.copyWith(clearError: true, waitingForNetwork: false);
+          _isSyncing = false;
+          _status = _status.copyWith(clearError: true, waitingForNetwork: false, isSyncing: false);
+          await refreshStatus();
+          if (_verificationDue(ignoreBackoff)) {
+            _lastVerifyAttemptMs = clock();
+            try {
+              _lastVerifyOk = await _verifyPersistedState(baseUrl, token);
+            } on _HttpFailure {
+              _lastVerifyOk = false; // the sync itself succeeded; compare again later
+            }
+            if (_lastVerifyOk) {
+              await helper.setLocalMetaSetting(
+                'sync_last_verified_at',
+                DateTime.fromMillisecondsSinceEpoch(clock()).toIso8601String(),
+              );
+            }
+          }
         }
         return pushed && pulled;
       } on _HttpFailure catch (f) {
@@ -1052,6 +1117,7 @@ class SyncService with ChangeNotifier {
           final st = r['status'];
           if (st == 'applied' || st == 'conflict' || st == 'rejected') {
             resolved++;
+            _changedInCycle = true;
           } else if (st == 'retry') {
             final err = '${r['error'] ?? ''}';
             firstRetryError ??= err.isNotEmpty ? err : null;
@@ -1079,6 +1145,7 @@ class SyncService with ChangeNotifier {
           [workerId],
         );
       }
+      await refreshStatus(); // the waiting count goes down batch by batch
     }
     return false;
   }
@@ -1348,7 +1415,9 @@ class SyncService with ChangeNotifier {
         );
         continue;
       }
-      final baseMs = min(15 * 60 * 1000, 5000 * pow(2, min(attempts - 1, 10)).toInt());
+      // An unreachable or waking server says nothing about the data: retry within a minute.
+      final maxMs = isTransportError ? 60 * 1000 : 15 * 60 * 1000;
+      final baseMs = min(maxMs, 5000 * pow(2, min(attempts - 1, 10)).toInt());
       final delay = (baseMs * (0.7 + _jitter.nextDouble() * 0.6)).round();
       await db.rawUpdate(
         'UPDATE sync_changes SET attempts = ?, next_attempt_at = ?, last_error = COALESCE(?, last_error), worker_id = NULL, locked_at = NULL WHERE id IN ($ph)',
@@ -1373,6 +1442,7 @@ class SyncService with ChangeNotifier {
       first = false;
       final res = await _request('GET', '$baseUrl/api/sync/v2/pull?${q.join('&')}', token, null);
       final changes = ((res['changes'] as List?) ?? const []).whereType<Map>().map((m) => m.cast<String, Object?>()).toList();
+      if (changes.isNotEmpty) _changedInCycle = true;
 
       await db.transaction((txn) async {
         await txn.execute('UPDATE sync_runtime SET applying_remote = 1 WHERE id = 1');
@@ -1659,7 +1729,8 @@ class SyncService with ChangeNotifier {
 
     final out = <Map<String, Object?>>[];
     for (final t in kSyncedTables) {
-      for (final r in await db.query(t.table, where: 'COALESCE(is_deleted, 0) = 0')) {
+      final where = 'COALESCE(is_deleted, 0) = 0 AND NOT ${DatabaseHelper.untouchedDefaultCondition(t.entity)}';
+      for (final r in await db.query(t.table, where: where)) {
         final uid = r['uid'] as String?;
         if (uid == null || uid.isEmpty) continue;
         final checksum = SyncChecksum.computeRecordChecksum(
@@ -2094,6 +2165,11 @@ class SyncService with ChangeNotifier {
 
   /* ---------------------------------------------------------------- http */
 
+  void _dropClient() {
+    _client?.close(force: true);
+    _client = null;
+  }
+
   Future<Map<String, Object?>> _request(
     String method,
     String url,
@@ -2115,15 +2191,17 @@ class SyncService with ChangeNotifier {
       if (customHttp != null) {
         res = await customHttp!(method, uri, headers, encoded);
       } else {
-        final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
+        // One connection for push, pull and verify instead of a TLS handshake each.
+        final client = _client ??= HttpClient()..connectionTimeout = const Duration(seconds: 30);
         try {
           final req = method == 'GET' ? await client.getUrl(uri) : await client.postUrl(uri);
           headers.forEach(req.headers.set);
           if (encoded != null) req.add(utf8.encode(encoded));
           final resp = await req.close().timeout(_requestTimeout);
-          res = (statusCode: resp.statusCode, body: await resp.transform(utf8.decoder).join());
-        } finally {
-          client.close(force: true);
+          res = (statusCode: resp.statusCode, body: await resp.transform(utf8.decoder).join().timeout(_requestTimeout));
+        } catch (_) {
+          _dropClient();
+          rethrow;
         }
       }
     } on TimeoutException {

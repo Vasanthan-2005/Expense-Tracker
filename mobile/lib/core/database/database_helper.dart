@@ -2559,13 +2559,25 @@ class DatabaseHelper {
     return Sqflite.firstIntValue(res) ?? 0;
   }
 
+  /// SQL condition matching the built-in accounts and categories the user never used or
+  /// changed. Every install creates them, and they are uploaded only once something
+  /// needs them, so they are not "missing" from the cloud. Empty for other entities.
+  static String untouchedDefaultCondition(String entity) {
+    final lastBuiltInId = switch (entity) { 'account' => 4, 'category' => 13, _ => 0 };
+    if (lastBuiltInId == 0) return '0';
+    return "(id <= $lastBuiltInId AND COALESCE(server_version, 0) = 0 AND NOT EXISTS "
+        "(SELECT 1 FROM sync_changes c WHERE c.entity = '$entity' AND c.uid = ${entity == 'account' ? 'accounts' : 'categories'}.uid))";
+  }
+
   Future<Map<String, int>> getLocalRecordCounts() async {
     final db = await database;
     final counts = <String, int>{};
     var total = 0;
     for (final t in kSyncedTables) {
       final cnt = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM ${t.table} WHERE COALESCE(is_deleted, 0) = 0'),
+            await db.rawQuery(
+              'SELECT COUNT(*) FROM ${t.table} WHERE COALESCE(is_deleted, 0) = 0 AND NOT ${untouchedDefaultCondition(t.entity)}',
+            ),
           ) ??
           0;
       counts[t.entity] = cnt;
