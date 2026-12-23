@@ -8,6 +8,7 @@ import { SyncTombstone } from '../models/SyncTombstone.js';
 import { recordAudit } from '../services/auditService.js';
 import { normalizeCategoryPayload } from '../services/syncService.js';
 import { computeRecordChecksum } from '../sync/checksum.js';
+import { removeDeletedRecords } from '../sync/removeDeleted.js';
 import { uuidv7 } from '../sync/uids.js';
 import { allocateNextLocalId, ensureSeededIfEmpty } from '../utils/defaults.js';
 import { runInTransaction, sessionOpts } from '../utils/transaction.js';
@@ -207,6 +208,7 @@ export const deleteCategory = asyncHandler(async (req, res) => {
       },
       sessionOpts(session, { upsert: true }),
     );
+    await removeDeletedRecords(Category, 'category', { _id: target._id }, session);
 
     await recordAudit({
       workspaceId,

@@ -2,6 +2,7 @@ import { createApp } from './app.js';
 import { connectDatabaseWithRetry, disconnectDatabase } from './config/db.js';
 import { env, validateEnv } from './config/env.js';
 import { startBackupScheduler, stopBackupScheduler } from './services/backupService.js';
+import { removeAllDeletedRecords } from './sync/v2Engine.js';
 
 function logDbError(error, attempt) {
   console.error(`[MongoDB] Connection attempt ${attempt} failed: ${error.message}`);
@@ -33,6 +34,9 @@ function bootstrap() {
   connectDatabaseWithRetry({ onError: logDbError }).then(() => {
     console.log(`[MongoDB] Connected to database "${env.mongodbDb}"`);
     startBackupScheduler();
+    removeAllDeletedRecords()
+      .then((n) => n > 0 && console.log(`[Sync] Moved ${n} deleted record(s) to sync_tombstones`))
+      .catch((error) => console.error(`[Sync] Could not move deleted records: ${error.message}`));
   });
 
   let shuttingDown = false;

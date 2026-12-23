@@ -6,6 +6,7 @@ import { Transfer } from '../models/Transfer.js';
 import { recordAudit } from '../services/auditService.js';
 import { normalizeTransferPayload } from '../services/syncService.js';
 import { computeRecordChecksum } from '../sync/checksum.js';
+import { removeDeletedRecords } from '../sync/removeDeleted.js';
 import { uuidv7 } from '../sync/uids.js';
 import { allocateNextLocalId } from '../utils/defaults.js';
 import { runInTransaction, sessionOpts } from '../utils/transaction.js';
@@ -176,6 +177,7 @@ export const deleteTransfer = asyncHandler(async (req, res) => {
       },
       sessionOpts(session, { upsert: true }),
     );
+    await removeDeletedRecords(Transfer, 'transfer', { _id: existing._id }, session);
 
     await recordAudit({
       workspaceId,

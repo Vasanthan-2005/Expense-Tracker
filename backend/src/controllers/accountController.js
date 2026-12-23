@@ -10,6 +10,7 @@ import { computeAccountsWithBalances } from '../services/analyticsService.js';
 import { recordAudit } from '../services/auditService.js';
 import { normalizeAccountPayload } from '../services/syncService.js';
 import { computeRecordChecksum } from '../sync/checksum.js';
+import { removeDeletedRecords } from '../sync/removeDeleted.js';
 import { uuidv7 } from '../sync/uids.js';
 import { allocateNextLocalId, ensureSeededIfEmpty } from '../utils/defaults.js';
 import { runInTransaction, sessionOpts } from '../utils/transaction.js';
@@ -245,6 +246,8 @@ export const deleteAccount = asyncHandler(async (req, res) => {
       },
       sessionOpts(session, { upsert: true }),
     );
+    await removeDeletedRecords(Account, 'account', { _id: target._id }, session);
+    await removeDeletedRecords(Transfer, 'transfer', { workspaceId }, session);
 
     await recordAudit({
       workspaceId,
