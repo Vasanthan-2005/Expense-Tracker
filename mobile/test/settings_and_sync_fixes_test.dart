@@ -43,6 +43,8 @@ void main() {
   });
 
   tearDown(() async {
+    // Let a background sync finish before its database is closed.
+    await SyncService.instance.whilePaused(DatabaseHelper.instance.closeDatabase);
     SyncService.instance.resetForTesting();
     AuthService.instance.resetForTesting();
     await DatabaseHelper.instance.closeDatabase();

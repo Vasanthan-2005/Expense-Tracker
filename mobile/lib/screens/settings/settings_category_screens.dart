@@ -16,6 +16,7 @@ import '../../services/auth_service.dart';
 import '../../services/export_import_service.dart';
 import '../../services/native_bubble_service.dart';
 import '../../services/sync_service.dart';
+import '../../widgets/sign_out_flow.dart';
 import '../categories/categories_screen.dart';
 import '../celebration/celebrations_screen.dart';
 import 'category_order_screen.dart';
@@ -359,8 +360,8 @@ class _AccountSyncSettingsScreenState extends State<AccountSyncSettingsScreen> {
           final syncStatus = SyncService.instance.status;
           final pending = syncStatus.pendingCount;
           final pct = syncStatus.completionPercent;
-          final isFull = syncStatus.phase == SyncPhase.fullySynchronised;
-          final hasProblem = syncStatus.sessionExpired || syncStatus.failedCount > 0 || syncStatus.conflictCount > 0;
+          final isFull = syncStatus.statusText == 'Synced';
+          final hasProblem = syncStatus.statusText == 'Failed';
           final statusColor = hasProblem
               ? theme.colorScheme.error
               : (isFull ? const Color(0xFF10B981) : const Color(0xFFF59E0B));
@@ -581,29 +582,16 @@ class _AccountSyncSettingsScreenState extends State<AccountSyncSettingsScreen> {
                       icon: Icons.logout_rounded,
                       iconColor: theme.colorScheme.error,
                       title: 'Sign Out',
-                      subtitle: 'Lock app and require login again',
+                      subtitle: 'Uploads your changes, then removes your data from this phone',
                       isDestructive: true,
                       onTap: () async {
                         final provider = context.read<SettingsProvider>();
-                        if (pending > 0) {
-                          final go = await showDialog<bool>(
-                            context: context,
-                            builder: (ctx) => AlertDialog(
-                              title: const Text('Changes not uploaded yet'),
-                              content: Text(
-                                '$pending change${pending == 1 ? ' is' : 's are'} saved on this phone but not yet in the cloud. '
-                                'They stay on this phone and upload when you sign back in to this account.',
-                              ),
-                              actions: [
-                                TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Stay signed in')),
-                                TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Sign out')),
-                              ],
-                            ),
-                          );
-                          if (go != true) return;
-                        }
-                        await provider.clearUserSession();
-                        if (context.mounted) {
+                        final done = await signOutSafely(
+                          context,
+                          ({bool keepLocked = false}) => AuthService.instance.signOut(settingsProvider: provider, keepLocked: keepLocked),
+                          pending: pending,
+                        );
+                        if (done && context.mounted) {
                           Navigator.of(context).popUntil((r) => r.isFirst);
                         }
                       },

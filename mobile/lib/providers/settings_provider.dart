@@ -283,23 +283,13 @@ class SettingsProvider with ChangeNotifier {
     SyncService.instance.onSessionUpdated();
   }
 
-  Future<void> clearUserSession() async {
-    final db = DatabaseHelper.instance;
-    // Remember who owns the local data (installs from before ownership tracking
-    // may not have it yet) so another account can't sign in and absorb it.
-    final currentUserId = _settings.authUserId;
-    final owner = await db.getSettingValue('auth_owner_user_id');
-    if ((owner == null || owner.isEmpty) && currentUserId != null && currentUserId.isNotEmpty) {
-      await db.setLocalMetaSetting('auth_owner_user_id', currentUserId);
-    }
-    _settings = _settings.copyWith(clearAuth: true);
+  /// Settings that arrived from the cloud.
+  Future<void> applySyncedSettings() async {
+    final before = _settings;
+    _settings = await DatabaseHelper.instance.getSettings();
     notifyListeners();
-    await db.setLocalMetaSetting('auth_user_id', '');
-    await db.setLocalMetaSetting('auth_email', '');
-    await db.setLocalMetaSetting('auth_user_name', '');
-    await SecureCredentialStore.instance.deleteSecret('auth_token');
-    await SecureCredentialStore.instance.deleteSecret('auth_pending_secret');
-    await db.setLocalMetaSetting('auth_pending_sync', '');
+    if (before.themeOption != _settings.themeOption) await NativeBubbleService.updateTheme(_settings.themeOption.name);
+    if (before.currencySymbol != _settings.currencySymbol) await NativeBubbleService.updateCurrency(_settings.currencySymbol);
   }
 
   Future<void> reloadSettings() async {

@@ -11,6 +11,8 @@ import 'settings/settings_screen.dart';
 import 'expense/add_edit_expense_modal.dart';
 import '../services/native_bubble_service.dart';
 import '../services/sync_service.dart';
+import '../providers/account_provider.dart';
+import '../providers/category_provider.dart';
 import '../providers/expense_provider.dart';
 import '../providers/reports_provider.dart';
 
@@ -34,6 +36,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> with Widget
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     SyncService.instance.start();
+    SyncService.instance.dataRevision.addListener(_reload);
+    // Restored between signing in and this screen opening.
+    if (SyncService.instance.dataRevision.value > 0) WidgetsBinding.instance.addPostFrameCallback((_) => _reload());
     NativeBubbleService.initializeListener(() {
       if (mounted) {
         context.read<ExpenseProvider>().refreshAll();
@@ -45,8 +50,36 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> with Widget
 
   @override
   void dispose() {
+    SyncService.instance.dataRevision.removeListener(_reload);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  bool _reloading = false;
+  bool _reloadAgain = false;
+
+  /// Shows records that arrived from the cloud, or the next account's after a switch.
+  Future<void> _reload() async {
+    if (_reloading) {
+      _reloadAgain = true;
+      return;
+    }
+    _reloading = true;
+    try {
+      do {
+        _reloadAgain = false;
+        if (!mounted) return;
+        final expenses = context.read<ExpenseProvider>(), accounts = context.read<AccountProvider>();
+        final categories = context.read<CategoryProvider>(), reports = context.read<ReportsProvider>();
+        await context.read<SettingsProvider>().applySyncedSettings();
+        await categories.loadCategories();
+        await accounts.refreshAccounts();
+        await expenses.refreshAll();
+        await reports.loadReportSummary();
+      } while (_reloadAgain);
+    } finally {
+      _reloading = false;
+    }
   }
 
   @override
@@ -171,10 +204,10 @@ class _SyncAttentionBanner extends StatelessWidget {
       listenable: SyncService.instance,
       builder: (context, _) {
         final s = SyncService.instance.status;
-        final needsAttention = s.sessionExpired || s.failedCount > 0 || (s.pendingCount > 0 && s.waitingForNetwork);
+        final critical = s.statusText == 'Failed';
+        final needsAttention = critical || !s.restored || (s.pendingCount > 0 && s.waitingForNetwork);
         if (!needsAttention) return const SizedBox.shrink();
         final scheme = Theme.of(context).colorScheme;
-        final critical = s.sessionExpired || s.failedCount > 0;
         return SafeArea(
           bottom: false,
           child: Material(
@@ -186,7 +219,7 @@ class _SyncAttentionBanner extends StatelessWidget {
                 child: Row(
                   children: [
                     Icon(
-                      s.sessionExpired ? Icons.lock_clock_rounded : (s.failedCount > 0 ? Icons.report_problem_rounded : Icons.cloud_off_rounded),
+                      s.sessionExpired ? Icons.lock_clock_rounded : (critical ? Icons.report_problem_rounded : (s.waitingForNetwork ? Icons.cloud_off_rounded : Icons.cloud_sync_rounded)),
                       size: 18,
                       color: critical ? scheme.onErrorContainer : scheme.onSecondaryContainer,
                     ),
@@ -197,7 +230,7 @@ class _SyncAttentionBanner extends StatelessWidget {
                         style: TextStyle(fontSize: 13, color: critical ? scheme.onErrorContainer : scheme.onSecondaryContainer),
                       ),
                     ),
-                    if (!s.sessionExpired)
+                    if (!s.sessionExpired && !s.isSyncing)
                       Text('Retry', style: TextStyle(fontWeight: FontWeight.w700, color: critical ? scheme.onErrorContainer : scheme.onSecondaryContainer)),
                   ],
                 ),
