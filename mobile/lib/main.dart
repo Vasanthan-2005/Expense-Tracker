@@ -9,6 +9,7 @@ import 'providers/reports_provider.dart';
 import 'providers/settings_provider.dart';
 import 'screens/auth/auth_screen.dart';
 import 'screens/main_navigation_screen.dart';
+import 'services/app_updates.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -25,6 +26,7 @@ void main() async {
       child: const ExpenseTrackerApp(),
     ),
   );
+  WidgetsBinding.instance.addPostFrameCallback((_) => appUpdater.start());
 }
 
 class ExpenseTrackerApp extends StatelessWidget {

@@ -64,24 +64,34 @@ Security behaviour:
 ### Admin website
 Build with `VITE_API_BASE_URL=https://<your-backend>/api npm run build` and serve `website/dist/` from the origin listed in `CORS_ORIGINS`.
 
-### Android release signing
-Every release **must be signed with the same key**, otherwise installed apps cannot update. Create the key once and keep it safe; losing it means users must uninstall and reinstall.
+### Android releases and updates
+Every push to `main` that changes `mobile/` (other than tests and `.md` files) publishes a new version by itself. [`release.yml`](.github/workflows/release.yml) runs the analysis and tests, builds and signs the APK, and creates a GitHub Release with the APK, its SHA-256 and `update.json`. Installed apps read that file, show the new version and install it after the user agrees in Android's own window. Nothing is published when a test fails, when the key is missing or different, or when the commit was released before.
 
-```bash
-keytool -genkey -v -keystore release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias expense-tracker
-base64 -w0 release.jks   # value for the ANDROID_KEYSTORE_BASE64 secret
-```
+- **Version:** the last number goes up by itself (1.1.0, 1.1.1, …) and so does the version code. For a bigger step, such as 1.2.0, change `version` in `mobile/pubspec.yaml`.
+- **Release notes** are the commit messages that touched `mobile/`. For your own text start the workflow by hand: **Actions → Android release → Run workflow**.
+- **In the app:** Settings → Updates & About. The app also checks by itself, at most every 12 hours. The code is in [`mobile/packages/app_updater`](mobile/packages/app_updater/README.md).
 
-Add the GitHub repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. Pushing a tag such as `v1.2.3` builds an APK with versionName `1.2.3` (the in-app updater compares against the tag) and publishes it. The release workflow fails if the secrets are missing, rather than publishing a debug-signed APK.
+**Once per repository**, under **Settings → Secrets and variables → Actions**:
 
-For local release builds, create `mobile/android/key.properties` (git-ignored):
+| Secret | Value |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | the keystore file as Base64 |
+| `ANDROID_KEYSTORE_PASSWORD` | password of the keystore |
+| `ANDROID_KEY_ALIAS` | name of the key in it |
+| `ANDROID_KEY_PASSWORD` | password of the key |
+
+**Keep the key.** Android only installs an update that is signed with the same key. When the key is lost, every user has to uninstall the app, which deletes its data on the phone. Keep a copy of the keystore and its passwords in a second safe place, and never in this repository. The workflow knows the key's fingerprint (`SIGNER_SHA256`) and refuses any other.
+
+For a signed build on your own computer create `mobile/android/key.properties` (ignored by Git):
 
 ```properties
-storeFile=/absolute/path/to/release.jks
+storeFile=C:/path/to/release.jks
 storePassword=...
-keyAlias=expense-tracker
+keyAlias=...
 keyPassword=...
 ```
+
+> `flutter run` and `flutter install` **uninstall the app and delete its data** when the phone has a version signed with another key, such as a release. Use an emulator or a phone without the app for development.
 
 Release builds only allow **HTTPS** backend URLs. Debug builds also accept `http://` for LAN development.
 

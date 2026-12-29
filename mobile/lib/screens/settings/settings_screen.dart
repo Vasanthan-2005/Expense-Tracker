@@ -1,3 +1,4 @@
+import 'package:app_updater/app_updater.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -5,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../../core/utils/currency_formatter.dart';
 import '../../models/app_settings.dart';
 import '../../providers/settings_provider.dart';
+import '../../services/app_updates.dart';
 import '../../services/sync_service.dart';
 import 'settings_category_screens.dart';
 import 'settings_widgets.dart';
@@ -266,12 +268,15 @@ class SettingsScreen extends StatelessWidget {
                       onTap: () => _open(context, const DataBackupSettingsScreen()),
                     ),
                     const Divider(height: 1),
-                    SettingsCategoryHubTile(
-                      icon: Icons.system_update_rounded,
-                      iconColor: const Color(0xFF8B5CF6),
-                      title: 'Updates & About',
-                      subtitle: 'Version 1.0.0 · GitHub Releases & app details',
-                      onTap: () => _open(context, const AboutUpdatesSettingsScreen()),
+                    InstalledVersion(
+                      appUpdater,
+                      builder: (context, version) => SettingsCategoryHubTile(
+                        icon: Icons.system_update_rounded,
+                        iconColor: const Color(0xFF8B5CF6),
+                        title: 'Updates & About',
+                        subtitle: 'Version $version · App updates & details',
+                        onTap: () => _open(context, const AboutUpdatesSettingsScreen()),
+                      ),
                     ),
                   ],
                 ),

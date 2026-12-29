@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:app_updater/app_updater.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -9,6 +10,7 @@ import 'history/expense_history_screen.dart';
 import 'reports/reports_screen.dart';
 import 'settings/settings_screen.dart';
 import 'expense/add_edit_expense_modal.dart';
+import '../services/app_updates.dart';
 import '../services/native_bubble_service.dart';
 import '../services/sync_service.dart';
 import '../providers/account_provider.dart';
@@ -194,7 +196,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> with Widget
 }
 
 
-/// Appears only when the user must know or do something about sync.
+/// Appears only when the user must know or do something about sync, or else when there is a new
+/// version of the app.
 class _SyncAttentionBanner extends StatelessWidget {
   const _SyncAttentionBanner();
 
@@ -206,7 +209,7 @@ class _SyncAttentionBanner extends StatelessWidget {
         final s = SyncService.instance.status;
         final critical = s.statusText == 'Failed';
         final needsAttention = critical || !s.restored || (s.pendingCount > 0 && s.waitingForNetwork);
-        if (!needsAttention) return const SizedBox.shrink();
+        if (!needsAttention) return UpdateBanner(appUpdater, belowStatusBar: true);
         final scheme = Theme.of(context).colorScheme;
         return SafeArea(
           bottom: false,

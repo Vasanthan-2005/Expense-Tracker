@@ -1,3 +1,4 @@
+import 'package:app_updater/app_updater.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +13,7 @@ import '../../providers/account_provider.dart';
 import '../../providers/category_provider.dart';
 import '../../providers/expense_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../../services/app_updates.dart';
 import '../../services/auth_service.dart';
 import '../../services/export_import_service.dart';
 import '../../services/native_bubble_service.dart';
@@ -22,7 +24,6 @@ import '../celebration/celebrations_screen.dart';
 import 'category_order_screen.dart';
 import 'settings_widgets.dart';
 import 'sync_health_screen.dart';
-import 'update_app_screen.dart';
 
 /// Category 1: Account, Cloud Sync, Server Connection, Security
 class AccountSyncSettingsScreen extends StatefulWidget {
@@ -2353,31 +2354,20 @@ class AboutUpdatesSettingsScreen extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const SettingsSectionHeader(title: 'App Updates', icon: Icons.system_update_rounded),
-            SettingsCard(
-              children: [
-                SettingsTile(
-                  icon: Icons.system_update_rounded,
-                  iconColor: const Color(0xFF6366F1),
-                  title: 'Update App',
-                  subtitle: 'Check for latest APK release on GitHub',
-                  trailing: const Icon(Icons.chevron_right_rounded, size: 20, color: Colors.grey),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (ctx) => const UpdateAppScreen()),
-                  ),
-                ),
-              ],
-            ),
+            SettingsCard(children: [UpdatePanel(appUpdater)]),
             const SizedBox(height: 18),
 
             const SettingsSectionHeader(title: 'About Application', icon: Icons.info_outline_rounded),
             SettingsCard(
               children: [
-                const SettingsTile(
-                  icon: Icons.verified_user_outlined,
-                  iconColor: Color(0xFF10B981),
-                  title: 'Expense Tracker Pro',
-                  subtitle: 'Version 1.0.0 • Offline-First + Zero-Data-Loss Cloud Sync',
+                InstalledVersion(
+                  appUpdater,
+                  builder: (context, version) => SettingsTile(
+                    icon: Icons.verified_user_outlined,
+                    iconColor: const Color(0xFF10B981),
+                    title: 'Expense Tracker Pro',
+                    subtitle: 'Version $version • Offline-First + Zero-Data-Loss Cloud Sync',
+                  ),
                 ),
                 const Divider(height: 1),
                 Padding(

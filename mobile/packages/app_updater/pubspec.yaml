@@ -1,0 +1,24 @@
+name: app_updater
+description: Updates an Android app from its own GitHub Releases. No server and no third-party packages.
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.4
+  flutter: ">=3.38.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: any
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.myverse.app_updater
+        pluginClass: AppUpdaterPlugin
