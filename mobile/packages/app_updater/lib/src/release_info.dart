@@ -126,8 +126,8 @@ class ReleaseInfo {
 ///
 /// The name comes from pubspec.yaml when that is higher than the last release, otherwise the last
 /// number goes up by one. The code is always higher than the last one. [runNumber] keeps it
-/// rising even when old releases were deleted, and the base of 10000 keeps it above every APK
-/// built by hand before (`--split-per-abi` gives codes up to 4001).
+/// rising even when old releases were deleted, and the base of 20000 keeps it above every APK
+/// built by hand: those have the 10000 from pubspec.yaml, and `--split-per-abi` adds up to 4000.
 ({String name, int code}) nextVersion({
   required String pubspecVersion,
   required int runNumber,
@@ -138,7 +138,7 @@ class ReleaseInfo {
   final last = previousName == null ? null : _numbers(previousName);
   final name = last == null || _compare(wanted, last) > 0 ? wanted : [last[0], last[1], last[2] + 1];
   final afterLast = (previousCode ?? 0) + 1;
-  final byRun = 10000 + runNumber;
+  final byRun = 20000 + runNumber;
   return (name: name.join('.'), code: afterLast > byRun ? afterLast : byRun);
 }
 

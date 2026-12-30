@@ -67,7 +67,8 @@ Build with `VITE_API_BASE_URL=https://<your-backend>/api npm run build` and serv
 ### Android releases and updates
 Every push to `main` that changes `mobile/` (other than tests and `.md` files) publishes a new version by itself. [`release.yml`](.github/workflows/release.yml) runs the analysis and tests, builds and signs the APK, and creates a GitHub Release with the APK, its SHA-256 and `update.json`. Installed apps read that file, show the new version and install it after the user agrees in Android's own window. Nothing is published when a test fails, when the key is missing or different, or when the commit was released before.
 
-- **Version:** the last number goes up by itself (1.1.0, 1.1.1, …) and so does the version code. For a bigger step, such as 1.2.0, change `version` in `mobile/pubspec.yaml`.
+- **Phones:** only the `arm64-v8a` file is published, for 64-bit ARM phones. That is nearly every phone of the last years, and the download is much smaller than one file for all phones. To build the same file on your computer: `flutter build apk --release --split-per-abi --target-platform=android-arm64`.
+- **Version:** the last number goes up by itself (1.1.0, 1.1.1, …) and so does the version code. Releases count from 20000, so a phone also updates from an APK that you built yourself. For a bigger step, such as 1.2.0, change `version` in `mobile/pubspec.yaml`.
 - **Release notes** are the commit messages that touched `mobile/`. For your own text start the workflow by hand: **Actions → Android release → Run workflow**.
 - **In the app:** Settings → Updates & About. The app also checks by itself, at most every 12 hours. The code is in [`mobile/packages/app_updater`](mobile/packages/app_updater/README.md).
 

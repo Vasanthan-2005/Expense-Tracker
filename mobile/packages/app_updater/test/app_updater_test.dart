@@ -439,25 +439,33 @@ void main() {
 
   group('nextVersion', () {
     test('the first release takes the name from pubspec.yaml', () {
-      expect(nextVersion(pubspecVersion: '1.1.0+7', runNumber: 1), (name: '1.1.0', code: 10001));
+      expect(nextVersion(pubspecVersion: '1.1.0+7', runNumber: 1), (name: '1.1.0', code: 20001));
     });
     test('later releases count up', () {
-      expect(nextVersion(pubspecVersion: '1.1.0+7', runNumber: 5, previousName: 'v1.1.9', previousCode: 10004), (
+      expect(nextVersion(pubspecVersion: '1.1.0+7', runNumber: 5, previousName: 'v1.1.9', previousCode: 20004), (
         name: '1.1.10',
-        code: 10005,
+        code: 20005,
       ));
     });
     test('a higher name in pubspec.yaml wins', () {
-      expect(nextVersion(pubspecVersion: '2.0.0', runNumber: 5, previousName: 'v1.10.3', previousCode: 10004), (
+      expect(nextVersion(pubspecVersion: '2.0.0', runNumber: 5, previousName: 'v1.10.3', previousCode: 20004), (
         name: '2.0.0',
-        code: 10005,
+        code: 20005,
       ));
     });
     test('the code rises even when the run number starts again', () {
       expect(
-        nextVersion(pubspecVersion: '1.0.0', runNumber: 1, previousName: 'v1.0.0', previousCode: 10400).code,
-        10401,
+        nextVersion(pubspecVersion: '1.0.0', runNumber: 1, previousName: 'v1.0.0', previousCode: 20400).code,
+        20401,
       );
+    });
+    test('a release is newer than every APK built by hand', () {
+      final version = RegExp(
+        r'^version:\s*(\S+)',
+        multiLine: true,
+      ).firstMatch(File('pubspec.yaml').readAsStringSync())![1]!;
+      final byHand = int.parse(version.split('+').last) + 4000; // the most that --split-per-abi adds
+      expect(nextVersion(pubspecVersion: version, runNumber: 1).code, greaterThan(byHand));
     });
     test('a strange version is refused', () {
       expect(() => nextVersion(pubspecVersion: '1.0', runNumber: 1), throwsFormatException);

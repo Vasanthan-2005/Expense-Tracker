@@ -32,6 +32,8 @@ env:
   # Certificate of the permanent signing key; not a secret. Android refuses an update that is
   # signed with another key, so an APK with another certificate is never published.
   SIGNER_SHA256: 487e642908be77be2893750484c4bafff23675d801e8c0b92024e31c1e386ee8
+  # Only the file for 64-bit ARM phones is published, which is much smaller than one for all phones.
+  BUILT_APK: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
 
 defaults:
   run:
@@ -142,24 +144,30 @@ jobs:
         run: |
           trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
           base64 --decode <<< "$ANDROID_KEYSTORE_BASE64" > "$ANDROID_KEYSTORE_PATH"
-          flutter build apk --release --no-pub --build-name="$VERSION_NAME" --build-number="$VERSION_CODE"
+          # Flutter adds 2000 to the version code of an arm64 file. The option -P prevents that,
+          # because the app compares this number with the one in update.json.
+          flutter build apk --release --no-pub --build-name="$VERSION_NAME" --build-number="$VERSION_CODE" \
+            --split-per-abi --target-platform=android-arm64 -P force-version-code-ignoring-abi=true
 
       - name: Check the APK
         env:
           VERSION_NAME: ${{ steps.version.outputs.name }}
           VERSION_CODE: ${{ steps.version.outputs.code }}
         run: |
-          apk=build/app/outputs/flutter-apk/app-release.apk
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -n 1)
-          signer=$("$tools/apksigner" verify --print-certs "$apk" | sed -nE 's/.*certificate SHA-256 digest: ([0-9a-f]{64}).*/\1/p' | sort -u)
+          signer=$("$tools/apksigner" verify --print-certs "$BUILT_APK" | sed -nE 's/.*certificate SHA-256 digest: ([0-9a-f]{64}).*/\1/p' | sort -u)
           if [[ "$signer" != "$SIGNER_SHA256" ]]; then
             echo "::error::The APK is signed with '$signer', not with the permanent key. Check the ANDROID_* secrets."
             exit 1
           fi
-          badging=$("$tools/aapt2" dump badging "$apk")
+          badging=$("$tools/aapt2" dump badging "$BUILT_APK")
           expected="package: name='$PACKAGE_NAME' versionCode='$VERSION_CODE' versionName='$VERSION_NAME' "
           if [[ "$badging" != "$expected"* ]]; then
             echo "::error::Expected $expected but the APK says: ${badging%%$'\n'*}"
+            exit 1
+          fi
+          if ! grep -qx "native-code: 'arm64-v8a'" <<< "$badging"; then
+            echo "::error::The APK is not for arm64-v8a only: $(grep native-code <<< "$badging")"
             exit 1
           fi
 
@@ -173,8 +181,8 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
           mkdir release
-          apk="$FILE_NAME-$RELEASE_TAG.apk"
-          cp build/app/outputs/flutter-apk/app-release.apk "release/$apk"
+          apk="$FILE_NAME-$RELEASE_TAG-arm64-v8a.apk"
+          cp "$BUILT_APK" "release/$apk"
           (cd release && sha256sum "$apk" > "$apk.sha256")
 
           export NOTES_FILE="$RUNNER_TEMP/notes.md"
