@@ -61,3 +61,8 @@ mobile/android/key.properties
 website/node_modules/
 website/dist/
 website/.env
+
+# Every other environment file too: only the examples belong in Git
+.env
+.env.*
+!.env.example
