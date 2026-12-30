@@ -186,8 +186,9 @@ class ApkDownload {
       await sink.close();
       sink = null;
       if (received != release.apkSize) throw const UpdateException(UpdateProblem.interrupted, 'too short');
+      // Complete, so it is kept even when it was cancelled at the last moment.
       await part.rename(target.path);
-      return true;
+      return !_cancelled;
     } on UpdateException catch (e) {
       if (_cancelled) return false;
       if (e.problem == UpdateProblem.checksum) {

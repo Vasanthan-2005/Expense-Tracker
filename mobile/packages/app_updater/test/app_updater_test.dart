@@ -339,6 +339,23 @@ void main() {
       expect(platform.installs, isEmpty);
     });
 
+    test('cancelling just as the download ends does not open the installer', () async {
+      final updater = await checked();
+      void cancelAtTheEnd() {
+        if (updater.phase == UpdatePhase.downloading && updater.progress == 1) updater.cancelDownload();
+      }
+
+      updater.addListener(cancelAtTheEnd);
+      await updater.update();
+      expect(updater.phase, UpdatePhase.idle);
+      expect(updater.problem, isNull);
+      expect(platform.installs, isEmpty);
+      updater.removeListener(cancelAtTheEnd);
+      await updater.update();
+      expect(platform.installs, hasLength(1));
+      expect(github.count('.apk'), 1, reason: 'the complete file is used');
+    });
+
     test('offline while downloading', () async {
       final updater = await checked();
       await github.stop();
