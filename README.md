@@ -101,3 +101,9 @@ A record deleted in the app or on the website leaves its MongoDB collection. `sy
 
 ## Known Limitations
 - `GET /api/admin/users` computes statistics in memory across all users. That is fine for hundreds of users, but should move to MongoDB aggregation pipelines before large-scale use.
+
+## Related projects
+
+- [MYVERSE](https://github.com/Vasanthan-2005/my_verse): the dashboard for all three apps, and the home of the shared sign-in
+- [IronLog](https://github.com/Vasanthan-2005/IronLog): offline workout tracker
+- [Task Manager](https://github.com/Vasanthan-2005/taskmanager): tasks, reminders and progress
